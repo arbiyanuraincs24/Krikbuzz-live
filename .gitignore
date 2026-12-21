@@ -1,0 +1,33 @@
+﻿# Dependencies
+**/node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Build output
+**/dist/
+**/build/
+**/coverage/
+
+# Generated Prisma client
+server/src/generated/prisma/
+
+# Local AI/editor skill files
+server/.agents/
+server/.claude/
+server/.windsurf/
+server/skills-lock.json
+
+# Logs
+*.log
+npm-debug.log*
+
+# Deployment
+.vercel/
+
+# Private keys
+*.pem
+*.key
