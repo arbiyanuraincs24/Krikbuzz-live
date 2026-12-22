@@ -5,7 +5,6 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { prisma } from "../config/prisma.ts";
 
-// Structure of a delivery stored in PostgreSQL
 type DeliveryEvent = {
   id: string;
   matchId: string;
@@ -23,36 +22,30 @@ type DeliveryEvent = {
   createdAt: Date;
 };
 
-// Message sent to connected clients
 type BallEvent = {
   type: "ball";
   seq: number;
   [key: string]: unknown;
 };
 
-// Information maintained for each connected client
 type ClientState = {
   socket: WebSocket;
   matchId: string;
   replaying: boolean;
   pending: BallEvent[];
   lastSent: number;
+  isAlive: boolean;
 };
 
-// All connected WebSocket clients
 const clients = new Set<ClientState>();
 
-// Send a delivery to one connected client
 function sendEvent(state: ClientState, event: BallEvent) {
-  if (state.socket.readyState !== WebSocket.OPEN) {
-    return;
-  }
+  if (state.socket.readyState !== WebSocket.OPEN) return;
 
   state.socket.send(JSON.stringify(event));
   state.lastSent = event.seq;
 }
 
-// Broadcast a new delivery to clients watching a match
 export function broadcastBall(
   matchId: string,
   delivery: DeliveryEvent
@@ -63,11 +56,8 @@ export function broadcastBall(
   };
 
   for (const client of clients) {
-    if (client.matchId !== matchId) {
-      continue;
-    }
+    if (client.matchId !== matchId) continue;
 
-    // Queue live events while historical events are replaying
     if (client.replaying) {
       client.pending.push(event);
     } else if (event.seq > client.lastSent) {
@@ -76,13 +66,11 @@ export function broadcastBall(
   }
 }
 
-// Attach WebSocket functionality to the HTTP server
 export function attachWebSocket(server: Server) {
   const wss = new WebSocketServer({
     noServer: true,
   });
 
-  // Handle incoming WebSocket upgrade requests
   server.on(
     "upgrade",
     (
@@ -106,7 +94,24 @@ export function attachWebSocket(server: Server) {
     }
   );
 
-  // Handle a newly connected client
+  // Check every connected client periodically.
+  const heartbeatTimer = setInterval(() => {
+    for (const client of clients) {
+      if (!client.isAlive) {
+        client.socket.terminate();
+        clients.delete(client);
+        continue;
+      }
+
+      client.isAlive = false;
+      client.socket.ping();
+    }
+  }, 10000);
+
+  wss.on("close", () => {
+    clearInterval(heartbeatTimer);
+  });
+
   wss.on(
     "connection",
     (socket: WebSocket, request: IncomingMessage) => {
@@ -134,11 +139,16 @@ export function attachWebSocket(server: Server) {
         replaying: true,
         pending: [],
         lastSent: since,
+        isAlive: true,
       };
 
       clients.add(state);
 
-      // Remove disconnected clients
+      // A pong means the connection is responsive.
+      socket.on("pong", () => {
+        state.isAlive = true;
+      });
+
       socket.on("close", () => {
         clients.delete(state);
       });
@@ -147,16 +157,11 @@ export function attachWebSocket(server: Server) {
         clients.delete(state);
       });
 
-      // Replay missed deliveries before live deliveries
       void (async () => {
         try {
           const match = await prisma.match.findUnique({
-            where: {
-              id: matchId,
-            },
-            select: {
-              id: true,
-            },
+            where: { id: matchId },
+            select: { id: true },
           });
 
           if (!match) {
@@ -169,20 +174,13 @@ export function attachWebSocket(server: Server) {
             await prisma.delivery.findMany({
               where: {
                 matchId,
-                seq: {
-                  gt: since,
-                },
+                seq: { gt: since },
               },
-              orderBy: {
-                seq: "asc",
-              },
+              orderBy: { seq: "asc" },
             });
 
-          // Send previously missed deliveries
           for (const delivery of missedDeliveries) {
-            if (socket.readyState !== WebSocket.OPEN) {
-              return;
-            }
+            if (socket.readyState !== WebSocket.OPEN) return;
 
             sendEvent(state, {
               type: "ball",
@@ -190,18 +188,10 @@ export function attachWebSocket(server: Server) {
             });
           }
 
-          // Sort live events received during replay
-          state.pending.sort(
-            (a, b) => a.seq - b.seq
-          );
+          state.pending.sort((a, b) => a.seq - b.seq);
 
-          // Send queued events that were not in replay
           for (const event of state.pending) {
-            if (
-              socket.readyState !== WebSocket.OPEN
-            ) {
-              return;
-            }
+            if (socket.readyState !== WebSocket.OPEN) return;
 
             if (event.seq > state.lastSent) {
               sendEvent(state, event);
@@ -210,18 +200,11 @@ export function attachWebSocket(server: Server) {
 
           state.pending = [];
           state.replaying = false;
-
         } catch (error) {
-          console.error(
-            "WebSocket replay error:",
-            error
-          );
+          console.error("WebSocket replay error:", error);
 
           if (socket.readyState === WebSocket.OPEN) {
-            socket.close(
-              1011,
-              "Unable to replay deliveries"
-            );
+            socket.close(1011, "Unable to replay deliveries");
           }
 
           clients.delete(state);
