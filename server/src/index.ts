@@ -33,7 +33,6 @@ app.get("/api/health", (_req, res) => {
 app.use("/api/auth", authRoutes);
 app.use("/api/matches", matchRoutes);
 app.use("/api/admin", adminRoutes);
-app.use("/api/matches", matchRoutes);
 app.use("/api/matches", simulationRoutes);
 // Attach WebSocket
 attachWebSocket(server);
