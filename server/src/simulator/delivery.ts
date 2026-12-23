@@ -126,28 +126,27 @@ export async function generateDelivery(
         wicketType = "Bowled";
         break;
 
-      case "random":
-        {
-          const deliveryRoll = Math.random();
+      case "random": {
+        const deliveryRoll = Math.random();
 
-          if (deliveryRoll < 0.05) {
-            extras = 1;
-            isLegalBall = false;
-          } else if (deliveryRoll < 0.08) {
-            extras = 1;
-            runs = randomItem([0, 1, 2, 4, 6]);
-            isLegalBall = false;
-          } else {
-            runs = randomItem(RUN_OPTIONS);
+        if (deliveryRoll < 0.05) {
+          extras = 1;
+          isLegalBall = false;
+        } else if (deliveryRoll < 0.08) {
+          extras = 1;
+          runs = randomItem([0, 1, 2, 4, 6]);
+          isLegalBall = false;
+        } else {
+          runs = randomItem(RUN_OPTIONS);
 
-            if (Math.random() < 0.05) {
-              isWicket = true;
-              runs = 0;
-              wicketType = randomItem(["Bowled", "Caught", "LBW"]);
-            }
+          if (Math.random() < 0.05) {
+            isWicket = true;
+            runs = 0;
+            wicketType = randomItem(["Bowled", "Caught", "LBW"]);
           }
         }
         break;
+      }
     }
 
     const totalRuns = runs + extras;
@@ -208,6 +207,8 @@ export async function generateDelivery(
       wickets >= MAX_WICKETS;
 
     // 9. Check whether the second innings has finished.
+    let targetReached = false;
+
     if (innings === 2) {
       const firstInningsDeliveries = await tx.delivery.findMany({
         where: { matchId, innings: 1 },
@@ -219,12 +220,81 @@ export async function generateDelivery(
         0
       );
 
-      const targetReached = inningsRuns > target;
+      targetReached = inningsRuns > target;
 
       if (inningsComplete || targetReached) {
         await tx.match.update({
           where: { id: matchId },
           data: { status: "COMPLETED" },
+        });
+      }
+    }
+
+    // 10. Determine whether this over is finished.
+    // Wides and no-balls do not complete an over.
+    // An innings ending early also settles its final partial over.
+    const overFinished =
+      (isLegalBall && legalBalls > 0 && legalBalls % 6 === 0) ||
+      inningsComplete ||
+      targetReached;
+
+    // 11. Automatically score predictions for the completed over.
+    if (overFinished) {
+      const overResult = await tx.delivery.aggregate({
+        where: {
+          matchId,
+          innings,
+          over,
+        },
+        _sum: {
+          totalRuns: true,
+        },
+      });
+
+      const actualRuns = overResult._sum.totalRuns ?? 0;
+
+      const buckets = [
+        "ZERO_TO_FIVE",
+        "SIX_TO_TEN",
+        "ELEVEN_PLUS",
+      ] as const;
+
+      const actualBucketIndex =
+        actualRuns <= 5
+          ? 0
+          : actualRuns <= 10
+            ? 1
+            : 2;
+
+      // Prediction over is one-based; delivery over is zero-based.
+      const predictions = await tx.prediction.findMany({
+        where: {
+          matchId,
+          innings,
+          over: over + 1,
+        },
+      });
+
+      // Score each user's prediction.
+      for (const prediction of predictions) {
+        const predictedBucketIndex = buckets.indexOf(
+          prediction.bucket as (typeof buckets)[number]
+        );
+
+        const distance = Math.abs(
+          predictedBucketIndex - actualBucketIndex
+        );
+
+        const points =
+          distance === 0
+            ? 10
+            : distance === 1
+              ? 3
+              : 0;
+
+        await tx.prediction.update({
+          where: { id: prediction.id },
+          data: { points },
         });
       }
     }

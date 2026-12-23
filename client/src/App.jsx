@@ -1,65 +1,1091 @@
 
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import "./App.css";
+
+const API_BASE = "http://localhost:5000";
+
+const normalizeTeam = (name) =>
+  String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+const cricketOversToDecimal = (overs) => {
+  const value = Number(overs || 0);
+  const wholeOvers = Math.floor(value);
+  const balls = Math.round((value - wholeOvers) * 10);
+
+  return wholeOvers + balls / 6;
+};
+
+const calculateRunRate = (runs, overs) => {
+  const decimalOvers = cricketOversToDecimal(overs);
+
+  return decimalOvers > 0
+    ? (Number(runs || 0) / decimalOvers).toFixed(2)
+    : "0.00";
+};
+
+// Convert CricketData innings into team score summaries.
+
+
+// Convert a Sportmonks ball into a factual delivery description.
+const mapSportmonksBall = (ball, index) => {
+  const score = ball.score || {};
+
+  const batter = ball.batsman?.fullname || "Batter";
+  const bowler = ball.bowler?.fullname || "Bowler";
+
+  const runs = Number(score.runs ?? 0);
+  const scoreName = String(score.name || "").trim();
+  const normalizedName = scoreName.toLowerCase();
+
+  const isWide =
+    normalizedName.includes("wide") ||
+    Number(score.wide || 0) > 0;
+
+  const isNoBall =
+    normalizedName.includes("no ball") ||
+    normalizedName.includes("noball") ||
+    Number(score.noball || 0) > 0 ||
+    Number(score.noball_runs || 0) > 0;
+
+  const isWicket = Boolean(score.is_wicket || score.out);
+
+  let description;
+
+  if (isWicket) {
+    description = scoreName || "WICKET!";
+  } else if (isWide) {
+    description = scoreName || `${runs} Wide${runs === 1 ? "" : "s"}`;
+  } else if (isNoBall) {
+    description = scoreName || `No-ball, ${runs} runs`;
+  } else if (score.six) {
+    description = "SIX!";
+  } else if (score.four) {
+    description = "FOUR!";
+  } else if (Number(score.bye || 0) > 0) {
+    const value = Number(score.bye);
+    description = `${value} Bye${value === 1 ? "" : "s"}`;
+  } else if (Number(score.leg_bye || 0) > 0) {
+    const value = Number(score.leg_bye);
+    description = `${value} Leg Bye${value === 1 ? "" : "s"}`;
+  } else if (runs === 0) {
+    description = "No run";
+  } else {
+    description = `${runs} run${runs === 1 ? "" : "s"}`;
+  }
+
+  const ballNumber =
+    ball.ball !== undefined && ball.ball !== null
+      ? String(ball.ball)
+      : `Ball ${index + 1}`;
+
+  return {
+    id: ball.id || `${ball.fixture_id}-${index}`,
+    seq: index + 1,
+    inningKey: String(ball.scoreboard || ""),
+    overLabel: ballNumber,
+    over: ballNumber,
+    batter,
+    bowler,
+    runs,
+    isLegalBall: score.ball === true,
+    byeRuns: Number(score.bye || 0),
+    legByeRuns: Number(score.leg_bye || 0),
+    noBallRuns: Number(score.noball_runs || 0),
+    isNoBall,
+    isWide,
+    isWicket,
+    description: `${bowler} to ${batter} — ${description}`,
+    commentary: "",
+    rawBall: ball,
+  };
+};
+const formatCricketOvers = (value) => {
+  if (value === null || value === undefined || value === "") {
+    return "—";
+  }
+
+  const [overs, balls] = String(value).split(".").map(Number);
+
+  if (!Number.isFinite(overs)) return "—";
+
+  const extraBalls = Number.isFinite(balls) ? balls : 0;
+
+  return `${overs + Math.floor(extraBalls / 6)}.${extraBalls % 6}`;
+};
+
+const getSportmonksChaseTracker = (fixture) => {
+  if (!fixture || !Array.isArray(fixture.runs)) return null;
+
+  const formatText = [
+    fixture.type,
+    fixture.league?.name,
+    fixture.round,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  let maxOvers = null;
+
+  if (/t20|twenty20|big bash/.test(formatText)) {
+    maxOvers = 20;
+  } else if (/odi|one day|50 over/.test(formatText)) {
+    maxOvers = 50;
+  }
+
+  // Don't guess the innings limit for other formats.
+  if (!maxOvers) return null;
+
+  const firstInnings = fixture.runs.find(
+    (item) => Number(item.inning) === 1
+  );
+
+  const secondInnings = fixture.runs.find(
+    (item) => Number(item.inning) === 2
+  );
+
+  if (!firstInnings || !secondInnings) return null;
+
+  const target = Number(firstInnings.score || 0) + 1;
+  const currentRuns = Number(secondInnings.score || 0);
+  const wickets = Number(secondInnings.wickets || 0);
+
+  const oversValue = String(secondInnings.overs ?? "0.0");
+  const [completedOvers, completedBalls] = oversValue
+    .split(".")
+    .map(Number);
+
+  const ballsBowled =
+    (Number.isFinite(completedOvers) ? completedOvers : 0) * 6 +
+    (Number.isFinite(completedBalls) ? completedBalls : 0);
+
+  const totalBalls = maxOvers * 6;
+
+  const ballsRemaining =
+    wickets >= 10
+      ? 0
+      : Math.max(0, totalBalls - ballsBowled);
+
+  const runsNeeded = Math.max(0, target - currentRuns);
+
+  const requiredRunRate =
+    ballsRemaining > 0 && runsNeeded > 0
+      ? (runsNeeded / (ballsRemaining / 6)).toFixed(2)
+      : "0.00";
+
+  const currentRunRate = calculateRunRate(
+    currentRuns,
+    secondInnings.overs
+  );
+
+  let status = `Need ${runsNeeded} runs from ${ballsRemaining} balls`;
+
+  if (runsNeeded === 0) {
+    status = "Target reached!";
+  } else if (wickets >= 10) {
+    status = "Chase ended — all out";
+  } else if (ballsRemaining === 0) {
+    status = "Overs completed";
+  }
+
+  return {
+    target,
+    currentRuns,
+    runsNeeded,
+    wickets,
+    ballsRemaining,
+    requiredRunRate,
+    currentRunRate,
+    battingTeam:
+      String(secondInnings.team_id) ===
+      String(fixture.localteam?.id)
+        ? fixture.localteam?.name
+        : fixture.visitorteam?.name,
+    status,
+  };
+};
+
+const getSportmonksScorecard = (fixture, inningKey) => {
+  if (!fixture) {
+    return {
+      batting: [],
+      bowling: [],
+      fallOfWickets: [],
+      extras: null,
+    };
+  }
+
+  const key = String(inningKey || "S1");
+
+  const lineup = Array.isArray(fixture.lineup)
+    ? fixture.lineup
+    : [];
+
+  const playerNames = new Map();
+
+  lineup.forEach((player) => {
+    if (player?.id !== undefined && player?.id !== null) {
+      const name =
+        player.fullname ||
+        [player.firstname, player.lastname]
+          .filter(Boolean)
+          .join(" ") ||
+        `Player #${player.id}`;
+
+      playerNames.set(String(player.id), name);
+    }
+  });
+
+  const getPlayerName = (playerId) =>
+    playerNames.get(String(playerId)) ||
+    `Player #${playerId ?? "Unknown"}`;
+
+  const inningsBatting = (
+    Array.isArray(fixture.batting) ? fixture.batting : []
+  )
+    .filter((item) => String(item.scoreboard) === key)
+    .sort((a, b) => Number(a.sort || 0) - Number(b.sort || 0));
+
+  const wicketDeliveries = (
+    Array.isArray(fixture.balls) ? fixture.balls : []
+  )
+    .filter(
+      (ball) =>
+        String(ball.scoreboard) === key &&
+        (ball.score?.is_wicket === true ||
+          ball.score?.out === true)
+    )
+    .sort((a, b) => {
+      const getBallOrder = (value) => {
+        const [over, ball] = String(value || "0.0")
+          .split(".")
+          .map(Number);
+
+        return over * 6 + ball;
+      };
+
+      return getBallOrder(a.ball) - getBallOrder(b.ball);
+    });
+
+  const dismissalByPlayer = new Map();
+
+  wicketDeliveries.forEach((ball) => {
+    const dismissedPlayerId = ball.batsmanout_id;
+
+    if (
+      dismissedPlayerId === undefined ||
+      dismissedPlayerId === null
+    ) {
+      return;
+    }
+
+    let dismissal = ball.score?.name || "Out";
+
+    if (ball.runout_by_id) {
+      dismissal += ` (run out by ${getPlayerName(
+        ball.runout_by_id
+      )})`;
+    } else if (ball.catchstump_id) {
+      dismissal += ` (c ${getPlayerName(
+        ball.catchstump_id
+      )})`;
+      dismissal += ` b ${getPlayerName(ball.bowler_id)}`;
+    } else if (
+      !dismissal.toLowerCase().includes("run out")
+    ) {
+      dismissal += ` b ${getPlayerName(ball.bowler_id)}`;
+    }
+
+    dismissalByPlayer.set(
+      String(dismissedPlayerId),
+      dismissal
+    );
+  });
+
+  const batting = inningsBatting.map((item) => ({
+    id: item.id,
+    playerId: item.player_id,
+    name: getPlayerName(item.player_id),
+    dismissal:
+      dismissalByPlayer.get(String(item.player_id)) ||
+      "Not out",
+    runs: Number(item.score || 0),
+    balls: Number(item.ball || 0),
+    fours: Number(item.four_x || 0),
+    sixes: Number(item.six_x || 0),
+    strikeRate: Number(item.rate || 0),
+  }));
+
+  const fallOfWickets = wicketDeliveries
+    .map((ball, index) => {
+      const dismissedPlayerId = ball.batsmanout_id;
+
+      if (
+        dismissedPlayerId === undefined ||
+        dismissedPlayerId === null
+      ) {
+        return null;
+      }
+
+      const battingRecord = inningsBatting.find(
+        (item) =>
+          String(item.player_id) === String(dismissedPlayerId)
+      );
+
+      return {
+        id: ball.id,
+        wicket: index + 1,
+        batter: getPlayerName(dismissedPlayerId),
+        score: battingRecord?.fow_score ?? "—",
+        over: formatCricketOvers(
+  battingRecord?.fow_balls ?? ball.ball
+),
+        dismissal: ball.score?.name || "Wicket",
+      };
+    })
+    .filter(Boolean);
+
+  const bowling = (
+    Array.isArray(fixture.bowling) ? fixture.bowling : []
+  )
+    .filter((item) => String(item.scoreboard) === key)
+    .sort((a, b) => Number(a.sort || 0) - Number(b.sort || 0))
+    .map((item) => ({
+      id: item.id,
+      name: getPlayerName(item.player_id),
+      overs: item.overs ?? 0,
+      maidens: Number(item.medians || 0),
+      runs: Number(item.runs || 0),
+      wickets: Number(item.wickets || 0),
+      economy: Number(item.rate || 0),
+    }));
+
+  const inningsNumber = Number(key.replace("S", ""));
+
+  const inningsSummary = (
+    Array.isArray(fixture.runs) ? fixture.runs : []
+  ).find(
+    (item) => Number(item.inning) === inningsNumber
+  );
+
+  return {
+    batting,
+    bowling,
+    fallOfWickets,
+    extras:
+      inningsSummary?.extra_runs ??
+      inningsSummary?.extras ??
+      null,
+  };
+};
+
+
+function getSportmonksMatchResult(fixture) {
+  if (!fixture) return null;
+
+  const winnerId = Number(fixture.winner_team_id);
+  const playerOfMatchId = Number(fixture.man_of_match_id);
+
+  const winner =
+    [fixture.localteam, fixture.visitorteam].find(
+      (team) => Number(team?.id) === winnerId
+    ) || null;
+
+  const playerOfMatch =
+    (fixture.lineup || []).find(
+      (player) => Number(player.id) === playerOfMatchId
+    ) ||
+    (fixture.balls || [])
+      .map((ball) => ball.batsman)
+      .find((player) => Number(player?.id) === playerOfMatchId) ||
+    (fixture.balls || [])
+      .map((ball) => ball.bowler)
+      .find((player) => Number(player?.id) === playerOfMatchId) ||
+    null;
+
+  return {
+    result: fixture.note || "",
+    winner: winner?.name || "",
+    playerOfMatch:
+      playerOfMatch?.fullname ||
+      [playerOfMatch?.firstname, playerOfMatch?.lastname]
+        .filter(Boolean)
+        .join(" "),
+    status: fixture.status || "",
+  };
+}
+const mapSportmonksFixture = (fixture) => {
+  const localTeam = fixture.localteam || {};
+  const visitorTeam = fixture.visitorteam || {};
+
+  const teamA = localTeam.name || "Team A";
+  const teamB = visitorTeam.name || "Team B";
+
+  const runs = Array.isArray(fixture.runs) ? fixture.runs : [];
+
+  const innings = runs.map((run) => {
+    const team =
+      String(run.team_id) === String(localTeam.id)
+        ? teamA
+        : String(run.team_id) === String(visitorTeam.id)
+          ? teamB
+          : "Unknown";
+
+    return {
+      battingTeam: team,
+      teamId: run.team_id,
+      runs: run.score ?? 0,
+      wickets: run.wickets ?? 0,
+      overs: run.overs ?? 0,
+      runRate: calculateRunRate(run.score, run.overs),
+      inning: run.inning,
+    };
+  });
+
+  const balls = Array.isArray(fixture.balls) ? fixture.balls : [];
+  const deliveries = balls.map(mapSportmonksBall);
+
+  // Determine match status using the provider's actual status.
+  const statusText = String(fixture.status || "")
+    .trim()
+    .toLowerCase();
+
+  const completedStatuses = [
+    "finished",
+    "completed",
+    "ft",
+    "abandoned",
+    "cancelled",
+    "canceled",
+  ];
+
+  const upcomingStatuses = [
+    "ns",
+    "not started",
+    "scheduled",
+    "upcoming",
+    "tbd",
+    "postponed",
+  ];
+
+  const liveStatuses = [
+    "1st innings",
+    "2nd innings",
+    "3rd innings",
+    "4th innings",
+    "innings break",
+    "lunch",
+    "tea",
+    "stumps",
+    "live",
+  ];
+
+  let status = "UPCOMING";
+
+  // Check completed and upcoming statuses BEFORE fixture.live.
+  if (
+    completedStatuses.includes(statusText) ||
+    fixture.winner_team_id
+  ) {
+    status = "COMPLETED";
+  } else if (upcomingStatuses.includes(statusText)) {
+    status = "UPCOMING";
+  } else if (
+    fixture.live === true ||
+    liveStatuses.includes(statusText) ||
+    statusText.includes("innings")
+  ) {
+    status = "LIVE";
+  }
+
+  const id = `sportmonks-${fixture.id}`;
+
+  const leagueName =
+    fixture.league?.name ||
+    fixture.round ||
+    "Cricket Match";
+
+  return {
+    id,
+    externalId: fixture.id,
+    source: "sportmonks",
+    title: leagueName,
+    teamA,
+    teamB,
+    status,
+    venue: fixture.venue?.name || "",
+    date: fixture.starting_at || "",
+    result: fixture.note || fixture.status || "",
+    teamInfo: [
+      {
+        name: teamA,
+        img: localTeam.image_path || "",
+      },
+      {
+        name: teamB,
+        img: visitorTeam.image_path || "",
+      },
+    ],
+    rawMatch: fixture,
+    _count: {
+      deliveries: deliveries.length,
+    },
+    innings,
+    deliveries,
+  };
+};
+function formatMatchDateTime(dateString) {
+  if (!dateString) return "Time not announced";
+
+  const date = new Date(dateString);
+
+  if (Number.isNaN(date.getTime())) {
+    return "Time not announced";
+  }
+
+  return (
+    date.toLocaleDateString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }) +
+    " • " +
+    date.toLocaleTimeString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }) +
+    " IST"
+  );
+}
 
 function App() {
   const [activeTab, setActiveTab] = useState("ALL");
   const [activeNav, setActiveNav] = useState("Home");
+const [authUser, setAuthUser] = useState(() => {
+  try {
+    return JSON.parse(localStorage.getItem("krikbuzz_user")) || null;
+  } catch {
+    return null;
+  }
+});
 
-  const [matches, setMatches] = useState([]);
+
+
+const [isAuthenticated, setIsAuthenticated] = useState(
+  () => Boolean(
+    localStorage.getItem("krikbuzz_token") &&
+    authUser
+  )
+);
+
+const [showAuthModal, setShowAuthModal] = useState(false);
+
+const [authMode, setAuthMode] = useState("login");
+const [authName, setAuthName] = useState("");
+const [authEmail, setAuthEmail] = useState("");
+const [authPassword, setAuthPassword] = useState("");
+const [authError, setAuthError] = useState("");
+const [authLoading, setAuthLoading] = useState(false);
+const [accountType, setAccountType] = useState("FAN");
+const [showPassword, setShowPassword] = useState(false);
+
+const handleAuthSubmit = async (event) => {
+  event.preventDefault();
+  setAuthError("");
+
+  if (authMode === "signup" && !authName.trim()) {
+    setAuthError("Please enter your name.");
+    return;
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authEmail.trim())) {
+    setAuthError("Please enter a valid email address.");
+    return;
+  }
+
+  if (authPassword.length < 8) {
+    setAuthError("Password must contain at least 8 characters.");
+    return;
+  }
+
+  setAuthLoading(true);
+
+  try {
+    const endpoint =
+      authMode === "signup" ? "/api/auth/signup" : "/api/auth/login";
+
+    const payload =
+      authMode === "signup"
+        ? {
+            name: authName.trim(),
+            email: authEmail.trim(),
+            password: authPassword,
+          }
+        : {
+            email: authEmail.trim(),
+            password: authPassword,
+          };
+
+    const response = await fetch(`${API_BASE}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await response.json();
+if (
+  response.ok &&
+  data.user?.role &&
+  data.user.role !== accountType
+) {
+  throw new Error(
+    `This account is registered as ${
+      data.user.role === "ADMIN" ? "Admin" : "Fan"
+    }. Please select the correct account type.`
+  );
+}
+    if (!response.ok) {
+      throw new Error(data.error || "Authentication failed.");
+    }
+
+    localStorage.setItem("krikbuzz_token", data.token);
+    localStorage.setItem("krikbuzz_user", JSON.stringify(data.user));
+
+
+    setAuthUser(data.user);
+    setIsAuthenticated(true);
+    setShowAuthModal(false);
+    setAuthName("");
+    setAuthEmail("");
+    setAuthPassword("");
+    setAuthError("");
+  } catch (error) {
+    setAuthError(error.message || "Something went wrong.");
+  } finally {
+    setAuthLoading(false);
+  }
+};
+const handleLogout = () => {
+  localStorage.removeItem("krikbuzz_token");
+  localStorage.removeItem("krikbuzz_user");
+
+  setAuthUser(null);
+  setIsAuthenticated(false);
+  setShowAuthModal(false);
+  setAuthMode("login");
+  setAuthName("");
+  setAuthEmail("");
+  setAuthPassword("");
+  setAuthError("");
+  setSelectedMatch(null);
+};
+
+  /** @type {[Array<Object>, Function]} */
+const [matches, setMatches] = useState([]);
   const [scoreboards, setScoreboards] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [connectionStatuses, setConnectionStatuses] = useState({});
 
-  const lastSeqRef = useRef({});
+  const [selectedMatch, setSelectedMatch] = useState(null);
+  const sportmonksResult =
+  selectedMatch?.source === "sportmonks" && selectedMatch.rawMatch
+    ? getSportmonksMatchResult(selectedMatch.rawMatch)
+    : null;
+  const [selectedDeliveries, setSelectedDeliveries] = useState([]);
+  const [selectedDeliveryInnings, setSelectedDeliveryInnings] = useState("S2");
+  const [detailsLoading, setDetailsLoading] = useState(false);
+// M4: Predictions and leaderboard
+const [myPredictions, setMyPredictions] = useState([]);
+const [leaderboard, setLeaderboard] = useState([]);
+const [predictionBucket, setPredictionBucket] = useState("SIX_TO_TEN");
+const [predictionOver, setPredictionOver] = useState("");
+const [predictionInnings, setPredictionInnings] = useState(1);
+const [predictionLoading, setPredictionLoading] = useState(false);
+const [predictionError, setPredictionError] = useState("");
+const [predictionMessage, setPredictionMessage] = useState("");
+const predictionScoreboard = selectedMatch?.id
+  ? scoreboards[selectedMatch.id]?.currentInnings
+  : null;
 
-  // Fetch matches and initial scoreboards.
+const predictionLegalBalls = predictionScoreboard?.legalBalls ?? 0;
+const predictionCurrentInnings = predictionScoreboard?.innings ?? 1;
+
+// Load predictions and leaderboard for the selected local match
+useEffect(() => {
+  if (
+    !selectedMatch?.id ||
+    selectedMatch.source === "sportmonks" ||
+    selectedMatch.source === "cricketdata" ||
+    !authUser
+  ) {
+    return;
+  }
+
+  let cancelled = false;
+
+  const loadPredictionData = async () => {
+    setPredictionInnings(predictionCurrentInnings);
+
+setPredictionOver(
+  String(Math.ceil(predictionLegalBalls / 6))
+);
+    setPredictionLoading(true);
+    setPredictionError("");
+
+    try {
+      const token = localStorage.getItem("krikbuzz_token");
+
+      const headers = {
+        Authorization: `Bearer ${token}`,
+      };
+
+      const [predictionsResponse, leaderboardResponse] =
+        await Promise.all([
+          fetch(
+            `${API_BASE}/api/predictions/${selectedMatch.id}`,
+            { headers }
+          ),
+          fetch(
+            `${API_BASE}/api/predictions/${selectedMatch.id}/leaderboard`,
+            { headers }
+          ),
+        ]);
+
+      const predictionsData = await predictionsResponse.json();
+      const leaderboardData = await leaderboardResponse.json();
+
+      if (!predictionsResponse.ok) {
+        throw new Error(
+          predictionsData.error || "Could not load predictions."
+        );
+      }
+
+      if (!leaderboardResponse.ok) {
+        throw new Error(
+          leaderboardData.error || "Could not load leaderboard."
+        );
+      }
+
+      if (!cancelled) {
+        setMyPredictions(
+  Array.isArray(predictionsData.predictions)
+    ? predictionsData.predictions
+    : []
+);
+
+        setLeaderboard(
+  Array.isArray(leaderboardData.leaderboard)
+    ? leaderboardData.leaderboard
+    : []
+);
+      }
+    } catch (error) {
+      if (!cancelled) {
+        setPredictionError(error.message);
+      }
+    } finally {
+      if (!cancelled) {
+        setPredictionLoading(false);
+      }
+    }
+  };
+
+  loadPredictionData();
+
+  return () => {
+    cancelled = true;
+  };
+}, [
+  selectedMatch?.id,
+  selectedMatch?.source,
+  authUser,
+  predictionLegalBalls,
+  predictionCurrentInnings,
+]);
+  const lastSeqRef = useRef({});
+  const selectedMatchRef = useRef(null);
+
   useEffect(() => {
+    selectedMatchRef.current = selectedMatch;
+  }, [selectedMatch]);
+
+  // Fetch local match delivery history.
+  const loadLocalDeliveries = useCallback(async (matchId) => {
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/matches/${matchId}/balls?since=0`
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to load delivery history.");
+      }
+
+      const data = await response.json();
+      setSelectedDeliveries(Array.isArray(data) ? data : []);
+    } catch (err) {
+      console.error("Delivery history error:", err);
+      setSelectedDeliveries([]);
+    }
+  }, []);
+
+  // Fetch detailed Sportmonks fixture information.
+const loadSportmonksDetails = useCallback(async (match) => {
+  try {
+    const response = await fetch(
+      `${API_BASE}/api/sportmonks/fixtures/${match.externalId}`
+    );
+
+    if (!response.ok) {
+      throw new Error("Unable to load Sportmonks match details.");
+    }
+
+    const payload = await response.json();
+    const fixture = payload.data?.data || payload.data;
+
+    if (!fixture) {
+      throw new Error("Sportmonks returned no fixture details.");
+    }
+
+    const mappedMatch = mapSportmonksFixture(fixture);
+
+    // Useful diagnostic: check whether player names are being returned.
+
+console.log(
+  "WICKET DELIVERIES:",
+  JSON.stringify(
+    (fixture.balls || []).filter(
+      (ball) =>
+        ball.score?.is_wicket === true ||
+        ball.score?.out === true
+    ),
+    null,
+    2
+  )
+);
+
+    const availableInnings = [
+      ...new Set(
+        mappedMatch.deliveries
+          .map((delivery) => delivery.inningKey)
+          .filter(Boolean)
+      ),
+    ].sort(
+      (a, b) =>
+        Number(a.replace("S", "")) -
+        Number(b.replace("S", ""))
+    );
+
+    // Keep the user's selected innings during refreshes.
+    // Only switch to the latest innings if the current one is unavailable.
+    if (availableInnings.length > 0) {
+      const latestInnings =
+        availableInnings[availableInnings.length - 1];
+
+      setSelectedDeliveryInnings((current) =>
+        availableInnings.includes(current)
+          ? current
+          : latestInnings
+      );
+    }
+
+    setScoreboards((previous) => ({
+      ...previous,
+      [match.id]: {
+        innings: mappedMatch.innings,
+        currentInnings:
+          mappedMatch.innings[mappedMatch.innings.length - 1] || null,
+      },
+    }));
+
+    setSelectedDeliveries(mappedMatch.deliveries);
+
+    // Update the selected match as well as the match list.
+    // This ensures the scorecard reads the detailed fixture,
+    // including its lineup, batting and bowling records.
+    setSelectedMatch((previous) =>
+      previous?.id === match.id
+        ? {
+            ...previous,
+            ...mappedMatch,
+          }
+        : previous
+    );
+
+    setMatches((previous) =>
+      previous.map((item) =>
+        item.id === match.id
+          ? {
+              ...item,
+              ...mappedMatch,
+            }
+          : item
+      )
+    );
+  } catch (err) {
+    console.error("Sportmonks details error:", err);
+    setSelectedDeliveries([]);
+  }
+}, [
+  setScoreboards,
+  setSelectedDeliveryInnings,
+  setSelectedDeliveries,
+  setSelectedMatch,
+  setMatches,
+]);
+
+  // Load local matches and CricketData matches.
+
+  // Load local Krikbuzz demo matches only.
+  useEffect(() => {
+    let active = true;
+
     const fetchMatches = async () => {
       try {
-        const response = await fetch(
-          "http://localhost:5000/api/matches"
-        );
+        const response = await fetch(`${API_BASE}/api/matches`);
 
         if (!response.ok) {
-          throw new Error("Unable to load matches from server.");
+          throw new Error("Unable to load local matches from server.");
         }
 
-        const data = await response.json();
-        setMatches(data);
+        const localMatches = await response.json();
+
+        if (!active) return;
 
         const scoreboardResults = await Promise.all(
-          data.map(async (match) => {
+          localMatches.map(async (match) => {
             try {
               const scoreboardResponse = await fetch(
-                `http://localhost:5000/api/matches/${match.id}/scoreboard`
+                `${API_BASE}/api/matches/${match.id}/scoreboard`
               );
 
               if (!scoreboardResponse.ok) {
                 return [match.id, null];
               }
 
-              const scoreboardData = await scoreboardResponse.json();
-              return [match.id, scoreboardData];
+              return [
+                match.id,
+                await scoreboardResponse.json(),
+              ];
             } catch {
               return [match.id, null];
             }
           })
         );
 
-        setScoreboards(Object.fromEntries(scoreboardResults));
+        if (!active) return;
+
+        setMatches((previous) => {
+          const sportmonksMatches = previous.filter(
+            (match) => match.source === "sportmonks"
+          );
+
+          return [
+            ...localMatches,
+            ...sportmonksMatches,
+          ];
+        });
+
+        setScoreboards((previous) => ({
+          ...previous,
+          ...Object.fromEntries(scoreboardResults),
+        }));
+
+        setError("");
       } catch (err) {
-        setError(err.message || "Something went wrong.");
+        if (active) {
+          setError(err.message || "Something went wrong.");
+        }
       } finally {
-        setLoading(false);
+        if (active) {
+          setLoading(false);
+        }
       }
     };
 
     fetchMatches();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // WebSocket connection and automatic reconnection.
+
+  // Load Sportmonks livescores and refresh them periodically.
+  useEffect(() => {
+    let active = true;
+
+    const fetchSportmonksMatches = async () => {
+      try {
+        const response = await fetch(
+          `${API_BASE}/api/sportmonks/matches`
+        );
+
+        if (!response.ok) {
+          throw new Error("Sportmonks request failed.");
+        }
+
+        const payload = await response.json();
+        const fixtures = Array.isArray(payload.data)
+          ? payload.data
+          : [];
+
+        const mappedMatches = fixtures.map(mapSportmonksFixture);
+
+        if (!active) return;
+
+        setMatches((previous) => {
+          const otherMatches = previous.filter(
+            (match) => match.source !== "sportmonks"
+          );
+
+          return [...otherMatches, ...mappedMatches];
+        });
+
+        setScoreboards((previous) => {
+          const updated = { ...previous };
+
+          mappedMatches.forEach((match) => {
+            updated[match.id] = {
+              innings: match.innings,
+              currentInnings:
+                match.innings[match.innings.length - 1] || null,
+            };
+          });
+
+          return updated;
+        });
+
+        setError("");
+      } catch (err) {
+        console.error("Sportmonks livescores error:", err);
+      }
+    };
+
+    fetchSportmonksMatches();
+
+    const refreshInterval = setInterval(
+      fetchSportmonksMatches,
+      60000
+    );
+
+    return () => {
+      active = false;
+      clearInterval(refreshInterval);
+    };
+  }, []);
+
+  // Local demo WebSocket connection and reconnection.
   useEffect(() => {
     if (matches.length === 0) return;
 
@@ -68,6 +1094,12 @@ function App() {
     const sockets = new Map();
     const reconnectTimers = new Map();
     const reconnectAttempts = new Map();
+
+    const localLiveMatches = matches.filter(
+      (match) =>
+        match.status === "LIVE" &&
+        !["cricketdata", "sportmonks"].includes(match.source)
+    );
 
     const updateConnectionStatus = (matchId, status) => {
       if (!active) return;
@@ -78,11 +1110,11 @@ function App() {
       }));
     };
 
-    const refreshScoreboard = async (matchId) => {
-      try {
-        const response = await fetch(
-          `http://localhost:5000/api/matches/${matchId}/scoreboard`
-        );
+  const refreshScoreboard = async (matchId) => {
+  try {
+    const response = await fetch(
+      `${API_BASE}/api/matches/${matchId}/scoreboard`
+    );
 
         if (!response.ok) return;
 
@@ -99,36 +1131,15 @@ function App() {
       }
     };
 
-    const scheduleReconnect = (match, firstConnection) => {
-      if (!active) return;
-
-      const matchId = match.id;
-
-      if (reconnectTimers.has(matchId)) return;
-
-      const attempts = reconnectAttempts.get(matchId) ?? 0;
-      const delay = Math.min(1000 * 2 ** attempts, 10000);
-
-      reconnectAttempts.set(matchId, attempts + 1);
-
-      const timer = setTimeout(() => {
-        reconnectTimers.delete(matchId);
-        connect(match, firstConnection);
-      }, delay);
-
-      reconnectTimers.set(matchId, timer);
-    };
-
     const connect = async (match, firstConnection = false) => {
       if (!active) return;
 
       const matchId = match.id;
 
-      // Find latest delivery on initial connection only.
       if (firstConnection) {
         try {
           const response = await fetch(
-            `http://localhost:5000/api/matches/${matchId}/balls?since=0`
+            `${API_BASE}/api/matches/${matchId}/balls?since=0`
           );
 
           if (!response.ok) {
@@ -169,9 +1180,6 @@ function App() {
       socket.onopen = () => {
         reconnectAttempts.set(matchId, 0);
         updateConnectionStatus(matchId, "connected");
-
-        console.log(`WebSocket connected: ${matchId}`);
-        console.log(`Connected after sequence: ${since}`);
       };
 
       socket.onmessage = async (message) => {
@@ -191,22 +1199,17 @@ function App() {
 
           lastSeqRef.current[matchId] = event.seq;
 
-          console.log(
-            `New delivery for ${matchId}:`,
-            event
-          );
-
           await refreshScoreboard(matchId);
+
+          if (selectedMatchRef.current?.id === matchId) {
+            await loadLocalDeliveries(matchId);
+          }
         } catch (err) {
-          console.error(
-            "Unable to process WebSocket message:",
-            err
-          );
+          console.error("Unable to process WebSocket message:", err);
         }
       };
 
-      socket.onerror = (err) => {
-        console.error(`WebSocket error for ${matchId}:`, err);
+      socket.onerror = () => {
         socket.close();
       };
 
@@ -222,12 +1225,29 @@ function App() {
       };
     };
 
-    // Connect only to LIVE matches.
-    matches
-      .filter((match) => match.status === "LIVE")
-      .forEach((match) => {
-        connect(match, true);
-      });
+    function scheduleReconnect(match, firstConnection) {
+      if (!active) return;
+
+      const matchId = match.id;
+
+      if (reconnectTimers.has(matchId)) return;
+
+      const attempts = reconnectAttempts.get(matchId) ?? 0;
+      const delay = Math.min(1000 * 2 ** attempts, 10000);
+
+      reconnectAttempts.set(matchId, attempts + 1);
+
+      const timer = setTimeout(() => {
+        reconnectTimers.delete(matchId);
+        connect(match, firstConnection);
+      }, delay);
+
+      reconnectTimers.set(matchId, timer);
+    }
+
+    localLiveMatches.forEach((match) => {
+      connect(match, true);
+    });
 
     return () => {
       active = false;
@@ -235,32 +1255,466 @@ function App() {
       reconnectTimers.forEach((timer) => clearTimeout(timer));
       reconnectTimers.clear();
 
-      sockets.forEach((socket) => {
-        socket.close();
-      });
-
+      sockets.forEach((socket) => socket.close());
       sockets.clear();
     };
-  }, [matches]);
+  }, [matches, loadLocalDeliveries]);
 
+  // Refresh the selected Sportmonks match while it is live.
+  useEffect(() => {
+    if (
+      !selectedMatch ||
+      selectedMatch.source !== "sportmonks" ||
+      selectedMatch.status !== "LIVE"
+    ) {
+      return undefined;
+    }
+
+    const interval = setInterval(() => {
+      loadSportmonksDetails(selectedMatch);
+    }, 60000);
+
+    return () => clearInterval(interval);
+  }, [selectedMatch, loadSportmonksDetails]);
+
+  // Filter matches by status.
   const filteredMatches =
     activeTab === "ALL"
       ? matches
       : matches.filter((match) => match.status === activeTab);
 
+  // Get innings for a specific team.
   const getTeamInnings = (matchId, teamName) => {
     const innings = scoreboards[matchId]?.innings || [];
+    const targetTeam = normalizeTeam(teamName);
 
     return innings.find(
-      (item) => item.battingTeam === teamName
+      (item) => normalizeTeam(item.battingTeam) === targetTeam
     );
   };
 
+  // Get team logo.
+  const getTeamImage = (match, teamName) => {
+    const team = match.teamInfo?.find(
+      (item) =>
+        item.name?.toLowerCase() === teamName?.toLowerCase()
+    );
+
+    return team?.img;
+  };
+
+  // Open selected match details.
+  const openMatchDetails = async (match) => {
+    setSelectedMatch(match);
+    setSelectedDeliveries([]);
+
+    if (match.source === "sportmonks") {
+      setDetailsLoading(true);
+      await loadSportmonksDetails(match);
+      setDetailsLoading(false);
+    } else if (match.source !== "cricketdata") {
+      setDetailsLoading(true);
+      await loadLocalDeliveries(match.id);
+      setDetailsLoading(false);
+    }
+
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  // Close selected match details.
+  const closeMatchDetails = () => {
+    setSelectedMatch(null);
+    setSelectedDeliveries([]);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+// Submit a prediction for the selected match
+const submitPrediction = async () => {
+  if (!selectedMatch?.id) return;
+
+  if (authUser?.role !== "FAN") {
+    setPredictionError("Only fan accounts can submit predictions.");
+    return;
+  }
+
+  setPredictionLoading(true);
+  setPredictionError("");
+  setPredictionMessage("");
+
+  try {
+    const token = localStorage.getItem("krikbuzz_token");
+
+    const response = await fetch(
+      `${API_BASE}/api/predictions/${selectedMatch.id}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          innings: Number(predictionInnings),
+          over: Number(predictionOver),
+          bucket: predictionBucket,
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      if (data.upcomingOver !== undefined) {
+        setPredictionOver(String(data.upcomingOver));
+      }
+
+      if (data.upcomingInnings !== undefined) {
+        setPredictionInnings(data.upcomingInnings);
+      }
+
+      throw new Error(data.error || "Could not submit prediction.");
+    }
+
+    setPredictionMessage("Your prediction was submitted successfully!");
+
+    // Refresh predictions and leaderboard
+    const headers = {
+      Authorization: `Bearer ${token}`,
+    };
+
+    const [predictionsResponse, leaderboardResponse] =
+      await Promise.all([
+        fetch(
+          `${API_BASE}/api/predictions/${selectedMatch.id}`,
+          { headers }
+        ),
+        fetch(
+          `${API_BASE}/api/predictions/${selectedMatch.id}/leaderboard`,
+          { headers }
+        ),
+      ]);
+
+    if (predictionsResponse.ok) {
+      const predictionsData = await predictionsResponse.json();
+      setMyPredictions(
+        Array.isArray(predictionsData) ? predictionsData : []
+      );
+    }
+
+    if (leaderboardResponse.ok) {
+      const leaderboardData = await leaderboardResponse.json();
+      setLeaderboard(
+        Array.isArray(leaderboardData) ? leaderboardData : []
+      );
+    }
+  } catch (error) {
+    setPredictionError(error.message);
+  } finally {
+    setPredictionLoading(false);
+  }
+};
+  // Format a local delivery.
+  const formatDelivery = (delivery) => {
+    return (
+      delivery.commentary ||
+      delivery.description ||
+      delivery.text ||
+      delivery.event ||
+      delivery.wicketType ||
+      `${delivery.runs ?? delivery.totalRuns ?? 0} runs`
+    );
+  };
+// SEPARATE ONBOARDING PAGE
+// Unauthenticated visitors see this before the Match Centre.
+if (!isAuthenticated) {
+  return (
+    <div className="onboarding-page">
+      <header className="onboarding-navbar">
+        <div className="brand">
+          <span className="brand-icon">K</span>
+          <span>
+            KRIK<span className="brand-highlight">BUZZ</span>
+            <small>LIVE CRICKET. LIVE PASSION.</small>
+          </span>
+        </div>
+
+        <button
+          className="onboarding-nav-button"
+          onClick={() => {
+            setAuthMode("login");
+            setAuthError("");
+            setShowAuthModal(true);
+          }}
+        >
+          Sign In
+        </button>
+      </header>
+
+      <main className="onboarding-content">
+        <section className="onboarding-hero">
+          <div className="onboarding-left">
+            <div className="onboarding-eyebrow">
+              <span className="live-dot"></span>
+              THE GAME NEVER STOPS
+            </div>
+
+            <h1>
+              LIVE CRICKET.
+              <br />
+              <span>LIVE PASSION.</span>
+            </h1>
+
+            <p>
+              Every ball. Every moment. Every emotion.
+              Your front-row seat to the world of cricket.
+              Follow live scores, match insights and
+              ball-by-ball action with Krikbuzz Live.
+            </p>
+
+            <button
+              className="onboarding-primary-button"
+              onClick={() => {
+                setAuthMode("login");
+                setAuthError("");
+                setShowAuthModal(true);
+              }}
+            >
+              Sign In to Continue <span>→</span>
+            </button>
+
+            <div className="onboarding-features">
+              <div>
+                <strong>LIVE</strong>
+                <span>Match updates</span>
+              </div>
+              <div>
+                <strong>REAL-TIME</strong>
+                <span>Ball-by-ball action</span>
+              </div>
+              <div>
+                <strong>ALL CRICKET</strong>
+                <span>One destination</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="onboarding-right">
+            <div className="onboarding-orbit orbit-one"></div>
+            <div className="onboarding-orbit orbit-two"></div>
+
+            <div className="onboarding-cricket-ball">
+              <span>K</span>
+            </div>
+
+            <div className="onboarding-floating-card">
+              <span className="live-dot"></span>
+              LIVE MATCH CENTRE
+              <strong>CRICKET, UNFILTERED.</strong>
+            </div>
+
+            <div className="onboarding-side-text">
+              BUILT FOR THE FANS.
+            </div>
+          </div>
+        </section>
+
+        <footer className="onboarding-footer">
+          <span>© 2026 KRIKBUZZ LIVE</span>
+          <span>MADE FOR THE LOVE OF CRICKET.</span>
+        </footer>
+      </main>
+
+      {showAuthModal && (
+        <div className="auth-overlay">
+          <section
+            className="auth-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auth-title"
+          >
+            <button
+              className="auth-close"
+              onClick={() => {
+                setShowAuthModal(false);
+                setAuthError("");
+              }}
+              aria-label="Back to welcome page"
+            >
+              ×
+            </button>
+
+            <div className="auth-brand-icon">K</div>
+
+            <p className="auth-eyebrow">WELCOME TO KRIKBUZZ</p>
+
+            <h2 id="auth-title">
+              {authMode === "login"
+                ? "Welcome Back!"
+                : "Join the Fans!"}
+            </h2>
+
+            <p className="auth-description">
+              {authMode === "login"
+                ? "Sign in to continue your cricket experience."
+                : "Create your account and be part of the action."}
+            </p>
+
+            <div className="account-type-selector">
+              <button
+                type="button"
+                className={
+                  accountType === "FAN"
+                    ? "account-type active"
+                    : "account-type"
+                }
+                onClick={() => {
+                  setAccountType("FAN");
+                  setAuthError("");
+                }}
+              >
+                <strong>Fan Account</strong>
+                <span>Follow matches and join the action</span>
+              </button>
+
+              <button
+                type="button"
+                className={
+                  accountType === "ADMIN"
+                    ? "account-type active"
+                    : "account-type"
+                }
+                onClick={() => {
+                  setAccountType("ADMIN");
+                  setAuthMode("login");
+                  setAuthError("");
+                }}
+              >
+                <strong>Admin Account</strong>
+                <span>Sign in to manage Krikbuzz</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleAuthSubmit}>
+              {authMode === "signup" && (
+                <label className="auth-field">
+                  Full Name
+                  <input
+                    type="text"
+                    value={authName}
+                    onChange={(event) =>
+                      setAuthName(event.target.value)
+                    }
+                    placeholder="Enter your name"
+                    autoComplete="name"
+                    required
+                  />
+                </label>
+              )}
+
+              <label className="auth-field">
+                Email Address
+                <input
+                  type="email"
+                  value={authEmail}
+                  onChange={(event) =>
+                    setAuthEmail(event.target.value)
+                  }
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  required
+                />
+              </label>
+
+              <label className="auth-field">
+                Password
+
+                <div className="password-input-wrap">
+                  <input
+                    type={showPassword ? "text" : "password"}
+                    value={authPassword}
+                    onChange={(event) =>
+                      setAuthPassword(event.target.value)
+                    }
+                    placeholder="Enter your password"
+                    autoComplete={
+                      authMode === "login"
+                        ? "current-password"
+                        : "new-password"
+                    }
+                    minLength={8}
+                    required
+                  />
+
+                  <button
+                    type="button"
+                    className="password-toggle"
+                    onClick={() =>
+                      setShowPassword((previous) => !previous)
+                    }
+                  >
+                    {showPassword ? "Hide" : "Show"}
+                  </button>
+                </div>
+              </label>
+
+              {authError && (
+                <p className="auth-error" role="alert">
+                  {authError}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                className="auth-submit"
+                disabled={authLoading}
+              >
+                {authLoading
+                  ? "Please wait..."
+                  : authMode === "login"
+                    ? "Sign In"
+                    : "Create Account"}
+              </button>
+            </form>
+
+            <p className="auth-switch">
+              {authMode === "login"
+                ? "Don't have an account?"
+                : "Already have an account?"}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (accountType === "ADMIN") {
+                    setAuthError(
+                      "Admin accounts are created by the system administrator."
+                    );
+                    return;
+                  }
+
+                  setAuthMode(
+                    authMode === "login" ? "signup" : "login"
+                  );
+                  setAuthError("");
+                }}
+              >
+                {authMode === "login"
+                  ? "Create an account"
+                  : "Sign in"}
+              </button>
+            </p>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
   return (
     <div className="app">
       <header className="navbar">
         <div className="nav-container">
-          <a className="brand" href="#home">
+          <a
+            className="brand"
+            href="#home"
+            onClick={closeMatchDetails}
+          >
             <span className="brand-icon">K</span>
             <span>
               KRIK<span className="brand-highlight">BUZZ</span>
@@ -273,241 +1727,898 @@ function App() {
               <button
                 key={item}
                 className={
-                  activeNav === item
-                    ? "nav-link active"
-                    : "nav-link"
+                  activeNav === item ? "nav-link active" : "nav-link"
                 }
-                onClick={() => setActiveNav(item)}
+                onClick={() => {
+                  setActiveNav(item);
+                  closeMatchDetails();
+                }}
               >
                 {item}
               </button>
             ))}
           </nav>
 
-          <button className="login-button">Sign In</button>
+          {authUser ? (
+  <div className="auth-user-menu">
+    <span className="auth-user-name">
+      Hi, {(authUser.name || authUser.email || "Fan").split(" ")[0]}
+    </span>
+    <button className="login-button" onClick={handleLogout}>
+      Logout
+    </button>
+  </div>
+) : (
+  <button
+    className="login-button"
+    onClick={() => {
+      setAuthMode("login");
+      setAuthError("");
+      setShowAuthModal(true);
+    }}
+  >
+    Sign In
+  </button>
+)}
         </div>
       </header>
 
       <main className="main-container" id="home">
-        <section className="hero">
-          <div className="hero-content">
-            <div className="eyebrow">
-              <span className="live-dot"></span>
-              THE GAME NEVER STOPS
-            </div>
+        {!selectedMatch ? (
+          <>
+            <section className="hero">
+              <div className="hero-content">
+                <div className="eyebrow">
+                  <span className="live-dot"></span>
+                  THE GAME NEVER STOPS
+                </div>
 
-            <h1>
-              Every ball.
-              <br />
-              Every moment.
-              <br />
-              <span>Every emotion.</span>
-            </h1>
+                <h1>
+                  Every ball.
+                  <br />
+                  Every moment.
+                  <br />
+                  <span>Every emotion.</span>
+                </h1>
 
-            <p>
-              Your front-row seat to the world of cricket.
-              Live scores, match insights and everything
-              in between.
-            </p>
+                <p>
+                  Your front-row seat to the world of cricket.
+                  Live scores, match insights and everything
+                  in between.
+                </p>
 
-            <a href="#matches" className="primary-button">
-              Explore matches <span>&rarr;</span>
-            </a>
-          </div>
-
-          <div className="hero-visual">
-            <div className="hero-circle"></div>
-            <div className="hero-ball">BALL</div>
-
-            <div className="hero-card">
-              <span className="live-dot"></span>
-              LIVE MATCH CENTRE
-              <strong>CRICKET, UNFILTERED.</strong>
-            </div>
-
-            <span className="hero-decoration">K</span>
-          </div>
-
-          <div className="hero-bottom">
-            <span>01 / THE HOME OF CRICKET</span>
-            <span>BUILT FOR THE FANS.</span>
-          </div>
-        </section>
-
-        <section className="matches-section" id="matches">
-          <div className="section-heading">
-            <div>
-              <div className="section-label">THE ACTION</div>
-
-              <h2>
-                Match Centre<span>.</span>
-              </h2>
-
-              <p>Follow every game as it unfolds.</p>
-            </div>
-
-            <div className="match-tabs">
-              {["ALL", "LIVE", "UPCOMING", "COMPLETED"].map((tab) => (
-                <button
-                  key={tab}
-                  className={
-                    activeTab === tab
-                      ? "tab active-tab"
-                      : "tab"
-                  }
-                  onClick={() => setActiveTab(tab)}
-                >
-                  {tab}
-
-                  {tab === "LIVE" && (
-                    <span className="tab-dot"></span>
-                  )}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="match-grid">
-            {loading && (
-              <div className="empty-state">
-                Loading matches...
+                <a href="#matches" className="primary-button">
+                  Explore matches <span>&rarr;</span>
+                </a>
               </div>
-            )}
 
-            {!loading && error && (
-              <div className="empty-state">{error}</div>
-            )}
+              <div className="hero-visual">
+                <div className="hero-circle"></div>
+                <div className="hero-ball">BALL</div>
 
-            {!loading &&
-              !error &&
-              filteredMatches.map((match) => {
-                const teamAInnings = getTeamInnings(
-                  match.id,
-                  match.teamA
-                );
+                <div className="hero-card">
+                  <span className="live-dot"></span>
+                  LIVE MATCH CENTRE
+                  <strong>CRICKET, UNFILTERED.</strong>
+                </div>
 
-                const teamBInnings = getTeamInnings(
-                  match.id,
-                  match.teamB
-                );
+                <span className="hero-decoration">K</span>
+              </div>
 
-                const currentInnings =
-                  scoreboards[match.id]?.currentInnings;
+              <div className="hero-bottom">
+                <span>01 / THE HOME OF CRICKET</span>
+                <span>BUILT FOR THE FANS.</span>
+              </div>
+            </section>
 
-                const connectionStatus =
-                  connectionStatuses[match.id] || "connecting";
+            <section className="matches-section" id="matches">
+              <div className="section-heading">
+                <div>
+                  <div className="section-label">THE ACTION</div>
+                  <h2>
+                    Match Centre<span>.</span>
+                  </h2>
+                  <p>Follow every game as it unfolds.</p>
+                </div>
+
+                <div className="match-tabs">
+                  {["ALL", "LIVE", "UPCOMING", "COMPLETED"].map((tab) => (
+                    <button
+                      key={tab}
+                      className={
+                        activeTab === tab ? "tab active-tab" : "tab"
+                      }
+                      onClick={() => setActiveTab(tab)}
+                    >
+                      {tab}
+                      {tab === "LIVE" && (
+                        <span className="tab-dot"></span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="match-grid">
+                {loading && (
+                  <div className="empty-state">Loading matches...</div>
+                )}
+
+                {!loading && error && (
+                  <div className="empty-state">{error}</div>
+                )}
+
+                {!loading &&
+                  !error &&
+                  filteredMatches.map((match) => {
+                    const teamAInnings = getTeamInnings(
+                      match.id,
+                      match.teamA
+                    );
+
+                    const teamBInnings = getTeamInnings(
+                      match.id,
+                      match.teamB
+                    );
+
+                    const currentInnings =
+                      scoreboards[match.id]?.currentInnings;
+
+                    const connectionStatus =
+                      connectionStatuses[match.id] || "connecting";
+
+                    return (
+                      <article className="match-card" key={match.id}>
+                        <div className="card-top">
+                          <span>{match.title}</span>
+
+                          <span
+                            className={`status ${
+                              match.status === "LIVE"
+                                ? "status-live"
+                                : match.status === "UPCOMING"
+                                  ? "status-upcoming"
+                                  : "status-completed"
+                            }`}
+                          >
+                            {match.status === "LIVE" && (
+                              <span className="live-dot"></span>
+                            )}
+                            {match.status}
+                          </span>
+                        </div>
+
+                        {match.status === "LIVE" &&
+                          !["cricketdata", "sportmonks"].includes(
+                            match.source
+                          ) && (
+                            <div
+                              className={`connection-status connection-${connectionStatus}`}
+                            >
+                              <span className="connection-dot"></span>
+                              {connectionStatus === "connected"
+                                ? "LIVE CONNECTION"
+                                : connectionStatus === "connecting"
+                                  ? "CONNECTING..."
+                                  : "RECONNECTING..."}
+                            </div>
+                          )}
+
+                        <div className="team-row">
+                          <div className="team-name">
+                            {getTeamImage(match, match.teamA) ? (
+                              <img
+                                className="team-logo"
+                                src={getTeamImage(match, match.teamA)}
+                                alt=""
+                                onError={(event) => {
+                                  event.currentTarget.style.display = "none";
+                                }}
+                              />
+                            ) : (
+                              <span className="flag">CR</span>
+                            )}
+
+                            <strong>{match.teamA}</strong>
+                          </div>
+
+                          <div className="team-score">
+                            <strong>
+                              {teamAInnings
+                                ? `${teamAInnings.runs}/${teamAInnings.wickets}`
+                                : "--"}
+                            </strong>
+                            <small>
+                              {teamAInnings
+                                ? `${teamAInnings.overs} OV`
+                                : ""}
+                            </small>
+                          </div>
+                        </div>
+
+                        <div className="team-row">
+                          <div className="team-name">
+                            {getTeamImage(match, match.teamB) ? (
+                              <img
+                                className="team-logo"
+                                src={getTeamImage(match, match.teamB)}
+                                alt=""
+                                onError={(event) => {
+                                  event.currentTarget.style.display = "none";
+                                }}
+                              />
+                            ) : (
+                              <span className="flag">CR</span>
+                            )}
+
+                            <strong>{match.teamB}</strong>
+                          </div>
+
+                          <div className="team-score">
+                            <strong>
+                              {teamBInnings
+                                ? `${teamBInnings.runs}/${teamBInnings.wickets}`
+                                : "--"}
+                            </strong>
+                            <small>
+                              {teamBInnings
+                                ? `${teamBInnings.overs} OV`
+                                : ""}
+                            </small>
+                          </div>
+                        </div>
+
+                        <div className="match-result">
+                          {match.status === "COMPLETED"
+                            ? match.result || "Match completed"
+                            : currentInnings
+                              ? `Run rate: ${currentInnings.runRate}`
+                              : match.result ||
+                                (match._count?.deliveries > 0
+                                  ? `${match._count.deliveries} deliveries recorded`
+                                  : "Scorecard details loading soon")}
+                        </div>
+
+                        <div className="venue">
+                          {match.venue || "Venue not announced"}
+                        </div>
+{match.date && (
+  <div className="venue">
+    {formatMatchDateTime(match.date)}
+  </div>
+)}
+                        <div className="venue">
+                          <small>
+                            Source:{" "}
+                            {match.source === "sportmonks"
+                              ? "Sportmonks"
+                              : match.source === "cricketdata"
+                                ? "CricketData.org"
+                                : "Krikbuzz"}
+                          </small>
+                        </div>
+
+                        <button
+                          className="match-link"
+                          onClick={() => openMatchDetails(match)}
+                        >
+                          View match details <span>&rarr;</span>
+                        </button>
+                      </article>
+                    );
+                  })}
+
+                {!loading &&
+                  !error &&
+                  filteredMatches.length === 0 && (
+                    <div className="empty-state">
+                      No matches in this category right now.
+                    </div>
+                  )}
+              </div>
+            </section>
+          </>
+        ) : (
+          <section className="matches-section match-details">
+            <button
+              className="match-link"
+              onClick={closeMatchDetails}
+            >
+              &larr; Back to Match Centre
+            </button>
+
+            <div className="section-heading">
+              <div>
+                <div className="section-label">MATCH CENTRE</div>
+                <h2>
+                  Match Details<span>.</span>
+                </h2>
+                <p>{selectedMatch.title}</p>
+              </div>
+
+              <span
+                className={`status ${
+                  selectedMatch.status === "LIVE"
+                    ? "status-live"
+                    : selectedMatch.status === "UPCOMING"
+                      ? "status-upcoming"
+                      : "status-completed"
+                }`}
+              >
+                {selectedMatch.status}
+              </span>
+            </div>
+
+            <article className="match-card detail-score-card">
+              <div className="card-top">
+  <span>{selectedMatch.title}</span>
+  <span>
+    {formatMatchDateTime(selectedMatch.date)}
+  </span>
+</div>
+
+              {[selectedMatch.teamA, selectedMatch.teamB].map((team) => {
+                const innings = getTeamInnings(selectedMatch.id, team);
 
                 return (
-                  <article className="match-card" key={match.id}>
-                    <div className="card-top">
-                      <span>{match.title}</span>
-
-                      <span
-                        className={`status ${
-                          match.status === "LIVE"
-                            ? "status-live"
-                            : match.status === "UPCOMING"
-                              ? "status-upcoming"
-                              : "status-completed"
-                        }`}
-                      >
-                        {match.status === "LIVE" && (
-                          <span className="live-dot"></span>
-                        )}
-
-                        {match.status}
-                      </span>
-                    </div>
-
-                    {match.status === "LIVE" && (
-                      <div
-                        className={`connection-status connection-${connectionStatus}`}
-                      >
-                        <span className="connection-dot"></span>
-
-                        {connectionStatus === "connected"
-                          ? "LIVE CONNECTION"
-                          : connectionStatus === "connecting"
-                            ? "CONNECTING..."
-                            : "RECONNECTING..."}
-                      </div>
-                    )}
-
-                    <div className="team-row">
-                      <div className="team-name">
+                  <div className="team-row" key={team}>
+                    <div className="team-name">
+                      {getTeamImage(selectedMatch, team) ? (
+                        <img
+                          className="team-logo"
+                          src={getTeamImage(selectedMatch, team)}
+                          alt=""
+                          onError={(event) => {
+                            event.currentTarget.style.display = "none";
+                          }}
+                        />
+                      ) : (
                         <span className="flag">CR</span>
-                        <strong>{match.teamA}</strong>
-                      </div>
-
-                      <div className="team-score">
-                        <strong>
-                          {teamAInnings
-                            ? `${teamAInnings.runs}/${teamAInnings.wickets}`
-                            : "--"}
-                        </strong>
-
-                        <small>
-                          {teamAInnings
-                            ? `${teamAInnings.overs} OV`
-                            : ""}
-                        </small>
-                      </div>
+                      )}
+                      <strong>{team}</strong>
                     </div>
 
-                    <div className="team-row">
-                      <div className="team-name">
-                        <span className="flag">CR</span>
-                        <strong>{match.teamB}</strong>
-                      </div>
-
-                      <div className="team-score">
-                        <strong>
-                          {teamBInnings
-                            ? `${teamBInnings.runs}/${teamBInnings.wickets}`
-                            : "--"}
-                        </strong>
-
-                        <small>
-                          {teamBInnings
-                            ? `${teamBInnings.overs} OV`
-                            : ""}
-                        </small>
-                      </div>
+                    <div className="team-score">
+                      <strong>
+                        {innings
+                          ? `${innings.runs}/${innings.wickets}`
+                          : selectedMatch.status === "UPCOMING"
+                            ? "Yet to bat"
+                            : "Score unavailable"}
+                      </strong>
+                      <small>
+                        {innings ? `${innings.overs} OV` : ""}
+                      </small>
                     </div>
-
-                    <div className="match-result">
-                      {currentInnings
-                        ? `Run rate: ${currentInnings.runRate}`
-                        : match._count?.deliveries > 0
-                          ? `${match._count.deliveries} deliveries recorded`
-                          : "Scorecard details loading soon"}
-                    </div>
-
-                    <div className="venue">
-                      {match.venue || "Venue not announced"}
-                    </div>
-
-                    <button className="match-link">
-                      View match details <span>&rarr;</span>
-                    </button>
-                  </article>
+                  </div>
                 );
               })}
 
-            {!loading &&
-              !error &&
-              filteredMatches.length === 0 && (
+              <div className="match-result">
+                {selectedMatch.result || "Match information"}
+              </div>
+
+              <div className="venue">
+                {selectedMatch.venue || "Venue not announced"}
+              </div>
+            </article>
+{sportmonksResult &&
+  selectedMatch.status === "COMPLETED" && (
+    <section className="match-result-panel">
+      <div className="section-label">MATCH RESULT</div>
+
+      <h2>
+        {sportmonksResult.winner
+          ? `${sportmonksResult.winner} won`
+          : "Match completed"}
+      </h2>
+
+      <p>
+        {sportmonksResult.result || "Result information unavailable"}
+      </p>
+
+      {sportmonksResult.playerOfMatch && (
+        <div className="player-of-match">
+          <div>
+            <span>PLAYER OF THE MATCH</span>
+            <h3>{sportmonksResult.playerOfMatch}</h3>
+          </div>
+          <span className="award-icon">★</span>
+        </div>
+      )}
+    </section>
+  )}
+            <div className="section-heading">
+              <div>
+                <div className="section-label">INNINGS</div>
+                <h2>
+                  Score Summary<span>.</span>
+                </h2>
+                <p>Available innings information from the match feed.</p>
+              </div>
+            </div>
+
+            <div className="match-grid">
+              {(scoreboards[selectedMatch.id]?.innings || []).map(
+                (innings, index) => (
+                  <article
+                    className="match-card"
+                    key={`${innings.battingTeam}-${index}`}
+                  >
+                    <div className="card-top">
+                      <span>Innings {innings.inning || index + 1}</span>
+                    </div>
+
+                    <h3>{innings.battingTeam}</h3>
+
+                    <div className="team-score">
+                      <strong>
+                        {innings.runs}/{innings.wickets}
+                      </strong>
+                      <small>{innings.overs} overs</small>
+                    </div>
+
+                    <div className="match-result">
+                      Run rate: {innings.runRate}
+                    </div>
+                  </article>
+                )
+              )}
+
+              {!(scoreboards[selectedMatch.id]?.innings || []).length && (
                 <div className="empty-state">
-                  No matches in this category right now.
+                  No innings score summary is available yet.
                 </div>
               )}
+            </div>
+
+{selectedMatch.source === "sportmonks" &&
+  selectedMatch.status === "LIVE" && (() => {
+  const tracker = getSportmonksChaseTracker(
+    selectedMatch.rawMatch
+  );
+
+  if (!tracker) return null;
+
+  return (
+    <section className="chase-tracker">
+      <div className="chase-top">
+        <div>
+          <div className="section-label">LIVE CHASE TRACKER</div>
+          <h2>{tracker.battingTeam} need {tracker.runsNeeded} runs</h2>
+        </div>
+        <span className="chase-badge">2ND INNINGS</span>
+      </div>
+
+      <p className="chase-status">{tracker.status}</p>
+
+      <div className="chase-stats">
+        <div className="chase-stat">
+          <span>Target</span>
+          <strong>{tracker.target}</strong>
+        </div>
+
+        <div className="chase-stat">
+          <span>Runs needed</span>
+          <strong>{tracker.runsNeeded}</strong>
+        </div>
+
+        <div className="chase-stat">
+          <span>Balls remaining</span>
+          <strong>{tracker.ballsRemaining}</strong>
+        </div>
+
+        <div className="chase-stat">
+          <span>Wickets remaining</span>
+          <strong>{10 - tracker.wickets}</strong>
+        </div>
+
+        <div className="chase-stat">
+          <span>Current run rate</span>
+          <strong>{tracker.currentRunRate}</strong>
+        </div>
+
+        <div className="chase-stat">
+          <span>Required run rate</span>
+          <strong>{tracker.requiredRunRate}</strong>
+        </div>
+      </div>
+    </section>
+  );
+})()}
+
+{selectedMatch.source === "sportmonks" && (() => {
+  const scorecard = getSportmonksScorecard(
+    selectedMatch.rawMatch,
+    selectedDeliveryInnings
+  );
+
+  const inningsNumber = Number(
+    String(selectedDeliveryInnings).replace("S", "")
+  );
+
+  const inningsSummary =
+    scoreboards[selectedMatch.id]?.innings?.[inningsNumber - 1];
+
+  return (
+    <section className="scorecard-section">
+      <div className="section-heading">
+        <div>
+          <div className="section-label">FULL SCORECARD</div>
+          <h2>
+            Batting & Bowling<span>.</span>
+          </h2>
+          <p>Player statistics from the selected innings.</p>
+        </div>
+      </div>
+
+      <div className="scorecard-panel">
+        <div className="scorecard-header">
+          <h3>
+            {inningsSummary?.battingTeam || `Innings ${inningsNumber}`}
+          </h3>
+          <span>
+            {inningsSummary
+              ? `${inningsSummary.runs}/${inningsSummary.wickets} (${inningsSummary.overs} overs)`
+              : "Innings score unavailable"}
+          </span>
+        </div>
+
+        <div className="scorecard-subheading">Batting</div>
+
+        {scorecard.batting.length > 0 ? (
+          <div className="scorecard-table-wrap">
+            <table className="scorecard-table">
+              <thead>
+                <tr>
+                  <th>Batter</th>
+                  <th>R</th>
+                  <th>B</th>
+                  <th>4s</th>
+                  <th>6s</th>
+                  <th>SR</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scorecard.batting.map((player, index) => (
+                  <tr key={player.id || index}>
+                    <td>
+                      {player.name}
+                      <span className="player-dismissal">
+                        {player.dismissal}
+                      </span>
+                    </td>
+                    <td className="number-cell">{player.runs}</td>
+                    <td>{player.balls}</td>
+                    <td>{player.fours}</td>
+                    <td>{player.sixes}</td>
+                    <td>
+                      {player.strikeRate
+                        ? player.strikeRate.toFixed(2)
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        </section>
+        ) : (
+          <div className="scorecard-empty">
+            Batting statistics are not available for this innings.
+          </div>
+        )}
+
+        <div className="scorecard-subheading">Bowling</div>
+
+        {scorecard.bowling.length > 0 ? (
+          <div className="scorecard-table-wrap">
+            <table className="scorecard-table">
+              <thead>
+                <tr>
+                  <th>Bowler</th>
+                  <th>O</th>
+                  <th>M</th>
+                  <th>R</th>
+                  <th>W</th>
+                  <th>Econ</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scorecard.bowling.map((player, index) => (
+                  <tr key={player.id || index}>
+                    <td>{player.name}</td>
+                    <td>{player.overs}</td>
+                    <td>{player.maidens}</td>
+                    <td>{player.runs}</td>
+                    <td className="number-cell">{player.wickets}</td>
+                    <td>
+                      {player.economy
+                        ? player.economy.toFixed(2)
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="scorecard-empty">
+            Bowling statistics are not available for this innings.
+          </div>
+        )}
+
+<div className="scorecard-subheading">
+  Fall of Wickets
+</div>
+
+{scorecard.fallOfWickets.length > 0 ? (
+  <div className="fall-of-wickets">
+    {scorecard.fallOfWickets.map((wicket) => (
+      <div
+        className="fow-row"
+        key={wicket.id}
+      >
+        <div className="fow-number">
+          {wicket.wicket}
+        </div>
+
+        <div className="fow-details">
+          <strong>{wicket.batter}</strong>
+          <span>
+            {wicket.dismissal}
+          </span>
+        </div>
+
+        <div className="fow-score">
+          <strong>{wicket.score}</strong>
+          <span>{wicket.over} ov</span>
+        </div>
+      </div>
+    ))}
+  </div>
+) : (
+  <div className="scorecard-empty">
+    No wicket information available for this innings yet.
+  </div>
+)}
+
+        <div className="scorecard-total">
+          <span>Innings total</span>
+          <span>
+            {inningsSummary
+              ? `${inningsSummary.runs}/${inningsSummary.wickets}`
+              : "Unavailable"}
+          </span>
+          <span>
+            Run rate: {inningsSummary?.runRate || "—"}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+})()}
+{/* M4: PREDICTIONS AND LEADERBOARD */}
+{selectedMatch.source !== "sportmonks" &&
+ selectedMatch.source !== "cricketdata" && (
+  <section className="predictions-section">
+    <div className="section-heading">
+      <div>
+        <div className="section-label">FAN ZONE</div>
+        <h2>
+          Predictions<span>.</span>
+        </h2>
+        <p>Predict the runs scored in the next over.</p>
+      </div>
+    </div>
+
+    {authUser?.role === "FAN" &&
+     selectedMatch.status === "LIVE" && (
+      <div className="prediction-form">
+        <div className="prediction-target">
+          <strong>Your prediction</strong>
+          <p>
+            Innings {predictionInnings} · Over {predictionOver}
+          </p>
+        </div>
+
+        <label htmlFor="prediction-bucket">
+          Expected runs
+        </label>
+
+        <select
+          id="prediction-bucket"
+          value={predictionBucket}
+          onChange={(event) =>
+            setPredictionBucket(event.target.value)
+          }
+        >
+          <option value="ZERO_TO_FIVE">0–5 runs</option>
+          <option value="SIX_TO_TEN">6–10 runs</option>
+          <option value="ELEVEN_PLUS">11+ runs</option>
+        </select>
+
+        <button
+          type="button"
+          onClick={submitPrediction}
+          disabled={predictionLoading || predictionOver === ""}
+        >
+          {predictionLoading ? "Submitting..." : "Submit Prediction"}
+        </button>
+      </div>
+    )}
+
+    {predictionError && (
+      <p className="prediction-error">{predictionError}</p>
+    )}
+
+    {predictionMessage && (
+      <p className="prediction-success">{predictionMessage}</p>
+    )}
+
+    <div className="prediction-results">
+      <h3>Your Predictions</h3>
+
+      {predictionLoading ? (
+        <p>Loading predictions...</p>
+      ) : myPredictions.length === 0 ? (
+        <p>No predictions submitted yet.</p>
+      ) : (
+        myPredictions.map((prediction) => (
+          <div
+            className="prediction-row"
+            key={prediction.id}
+          >
+            <span>
+              Innings {prediction.innings} · Over {prediction.over}
+            </span>
+            <strong>{prediction.bucket.replaceAll("_", " ")}</strong>
+            <span>{prediction.points} points</span>
+          </div>
+        ))
+      )}
+
+      <h3>Leaderboard</h3>
+
+      {leaderboard.length === 0 ? (
+        <p>No leaderboard entries yet.</p>
+      ) : (
+        leaderboard.map((player, index) => (
+          <div
+            className="leaderboard-row"
+            key={player.userId || player.id || index}
+          >
+            <span>#{player.rank || index + 1}</span>
+            <strong>{player.name || player.username || "Player"}</strong>
+            <span>{player.points ?? player.totalPoints ?? 0} pts</span>
+          </div>
+        ))
+      )}
+    </div>
+  </section>
+)}
+            <div className="section-heading">
+              <div>
+                <div className="section-label">BALL BY BALL</div>
+                <h2>
+                  {selectedMatch.source === "sportmonks"
+                    ? "Delivery Feed"
+                    : "Commentary"}
+                  <span>.</span>
+                </h2>
+                <p>
+                  {selectedMatch.source === "sportmonks"
+                    ? "Ball-by-ball events."
+                    : "Delivery information available for this match."}
+                </p>
+              </div>
+            </div>
+{selectedMatch.source === "sportmonks" && (
+  <div className="match-tabs delivery-innings-tabs">
+    {[...new Set(
+      selectedDeliveries
+        .map((delivery) => delivery.inningKey)
+        .filter(Boolean)
+    )]
+      .sort(
+        (a, b) =>
+          Number(a.replace("S", "")) -
+          Number(b.replace("S", ""))
+      )
+      .map((inningKey) => {
+        const inningNumber = Number(inningKey.replace("S", ""));
+
+        return (
+          <button
+            key={inningKey}
+            className={
+              selectedDeliveryInnings === inningKey
+                ? "tab active-tab"
+                : "tab"
+            }
+            onClick={() => setSelectedDeliveryInnings(inningKey)}
+          >
+            {inningNumber === 1
+              ? "1st Innings"
+              : inningNumber === 2
+                ? "2nd Innings"
+                : `${inningNumber}th Innings`}
+          </button>
+        );
+      })}
+  </div>
+)}
+            {selectedMatch.source === "cricketdata" ? (
+              <article className="match-card">
+                <h3>Commentary not available in this feed</h3>
+                <p>
+                  This match feed provides the match score summary.
+                  It does not provide ball-by-ball commentary through
+                  the current endpoint.
+                </p>
+
+                {selectedMatch.rawMatch?.bbbEnabled === false && (
+                  <p>
+                    The provider marks ball-by-ball coverage as unavailable
+                    for this match.
+                  </p>
+                )}
+              </article>
+            ) : (
+              <article className="match-card">
+                <h3>
+                  {selectedMatch.source === "sportmonks"
+                    ? "Actual match deliveries"
+                    : "Local match delivery history"}
+                </h3>
+
+                {detailsLoading ? (
+                  <p>Loading deliveries...</p>
+                ) : selectedDeliveries.length > 0 ? (
+  <div className="delivery-list">
+    {(selectedMatch.source === "sportmonks"
+      ? selectedDeliveries.filter(
+          (delivery) =>
+            delivery.inningKey === selectedDeliveryInnings
+        )
+      : selectedDeliveries
+    )
+      .slice()
+      .reverse()
+                      .map((delivery, index) => (
+                        <div
+                          className="team-row"
+                          key={delivery.id || delivery.seq || index}
+                        >
+                          <strong>
+                            {delivery.overLabel ||
+                              delivery.over ||
+                              delivery.seq ||
+                              `Ball ${index + 1}`}
+                          </strong>
+                          <span>{formatDelivery(delivery)}</span>
+                        </div>
+                      ))}
+                  </div>
+                ) : (
+                  <p>
+                    No delivery history is available for this match yet.
+                  </p>
+                )}
+              </article>
+            )}
+
+            <button
+              className="primary-button"
+              onClick={closeMatchDetails}
+            >
+              Back to all matches <span>&larr;</span>
+            </button>
+          </section>
+        )}
 
         <footer className="footer">
           <div className="brand footer-brand">
             <span className="brand-icon">K</span>
-
             <span>
               KRIK<span className="brand-highlight">BUZZ</span>
               <small>LIVE CRICKET. LIVE PASSION.</small>
@@ -515,10 +2626,175 @@ function App() {
           </div>
 
           <p>Made for the love of cricket.</p>
-
           <span>Copyright 2026 KRIKBUZZ LIVE</span>
         </footer>
       </main>
+      {showAuthModal && (
+  <div
+    className="auth-overlay"
+    onClick={() => {
+  if (isAuthenticated) {
+    setShowAuthModal(false);
+  }
+}}
+  >
+    <section
+      className="auth-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="auth-title"
+      onClick={(event) => event.stopPropagation()}
+    >
+      <button
+        className="auth-close"
+        onClick={() => {
+  if (isAuthenticated) {
+    setShowAuthModal(false);
+  }
+}}
+        aria-label="Close authentication"
+      >
+        ×
+      </button>
+
+      <div className="auth-brand-icon">K</div>
+
+      <p className="auth-eyebrow">WELCOME TO KRIKBUZZ</p>
+
+      <h2 id="auth-title">
+        {authMode === "login" ? "Welcome Back!" : "Join the Fans!"}
+      </h2>
+
+      <p className="auth-description">
+        {authMode === "login"
+          ? "Sign in to continue your cricket experience."
+          : "Create your account and be part of the action."}
+      </p>
+<div className="account-type-selector">
+  <button
+    type="button"
+    className={accountType === "FAN" ? "account-type active" : "account-type"}
+    onClick={() => {
+      setAccountType("FAN");
+      setAuthError("");
+    }}
+  >
+    <strong>Fan Account</strong>
+    <span>Follow matches and join the action</span>
+  </button>
+
+  <button
+    type="button"
+    className={accountType === "ADMIN" ? "account-type active" : "account-type"}
+    onClick={() => {
+      setAccountType("ADMIN");
+      setAuthMode("login");
+      setAuthError("");
+    }}
+  >
+    <strong>Admin Account</strong>
+    <span>Sign in to manage Krikbuzz</span>
+  </button>
+</div>
+      <form onSubmit={handleAuthSubmit}>
+        {authMode === "signup" && (
+          <label className="auth-field">
+            Full Name
+            <input
+              type="text"
+              value={authName}
+              onChange={(event) => setAuthName(event.target.value)}
+              placeholder="Enter your name"
+              autoComplete="name"
+              required
+            />
+          </label>
+        )}
+
+        <label className="auth-field">
+          Email Address
+          <input
+            type="email"
+            value={authEmail}
+            onChange={(event) => setAuthEmail(event.target.value)}
+            placeholder="you@example.com"
+            autoComplete="email"
+            required
+          />
+        </label>
+
+        <label className="auth-field">
+  Password
+
+  <div className="password-input-wrap">
+    <input
+      type={showPassword ? "text" : "password"}
+      value={authPassword}
+      onChange={(event) => setAuthPassword(event.target.value)}
+      placeholder="Enter your password"
+      autoComplete={
+        authMode === "login"
+          ? "current-password"
+          : "new-password"
+      }
+      minLength={8}
+      required
+    />
+
+    <button
+      type="button"
+      className="password-toggle"
+      onClick={() => setShowPassword((previous) => !previous)}
+    >
+      {showPassword ? "Hide" : "Show"}
+    </button>
+  </div>
+</label>
+
+        {authError && (
+          <p className="auth-error" role="alert">
+            {authError}
+          </p>
+        )}
+
+        <button
+          type="submit"
+          className="auth-submit"
+          disabled={authLoading}
+        >
+          {authLoading
+            ? "Please wait..."
+            : authMode === "login"
+              ? "Sign In"
+              : "Create Account"}
+        </button>
+      </form>
+
+      <p className="auth-switch">
+        {authMode === "login"
+          ? "Don't have an account?"
+          : "Already have an account?"}
+
+      <button
+  type="button"
+  onClick={() => {
+    if (accountType === "ADMIN") {
+      setAuthError("Admin accounts are created by the system administrator.");
+      return;
+    }
+
+    setAuthMode(authMode === "login" ? "signup" : "login");
+    setAuthError("");
+  }}
+>
+  {authMode === "login"
+    ? "Create an account"
+    : "Already have an account? Sign in"}
+</button>
+      </p>
+    </section>
+  </div>
+)}
     </div>
   );
 }
