@@ -24,21 +24,19 @@ export async function generateDelivery(
   scenario: DeliveryScenario = "random"
 ) {
   return prisma.$transaction(async (tx) => {
-    // 1. Verify that the match exists and is live.
+    // 1. Verify the match.
     const match = await tx.match.findUnique({
       where: { id: matchId },
       select: { id: true, status: true },
     });
 
-    if (!match) {
-      throw new Error("Match not found");
-    }
+    if (!match) throw new Error("Match not found");
 
     if (match.status !== "LIVE") {
       throw new Error("Deliveries can only be generated for live matches");
     }
 
-    // 2. Find the most recent delivery.
+    // 2. Find the latest delivery.
     const lastDelivery = await tx.delivery.findFirst({
       where: { matchId },
       orderBy: { seq: "desc" },
@@ -66,28 +64,24 @@ export async function generateDelivery(
       (delivery) => delivery.isWicket
     ).length;
 
-    let previousInningsComplete =
+    const previousInningsComplete =
       previousLegalBalls >= MAX_OVERS * 6 ||
       previousWickets >= MAX_WICKETS;
 
-    // Start the second innings when the first innings ends.
     if (innings === 1 && previousInningsComplete) {
       innings = 2;
       previousDeliveries = [];
       previousLegalBalls = 0;
       previousWickets = 0;
-      previousInningsComplete = false;
-    }
-
-    if (innings === 2 && previousInningsComplete) {
+    } else if (innings === 2 && previousInningsComplete) {
       throw new Error("Match is already complete");
     }
 
-    // 4. Calculate position using legal balls only.
+    // 4. Calculate delivery position.
     const over = Math.floor(previousLegalBalls / 6);
     const ball = (previousLegalBalls % 6) + 1;
 
-    // 5. Generate the requested delivery.
+    // 5. Generate delivery.
     let runs = 0;
     let extras = 0;
     let isLegalBall = true;
@@ -112,10 +106,6 @@ export async function generateDelivery(
         break;
 
       case "wide":
-        extras = 1;
-        isLegalBall = false;
-        break;
-
       case "no-ball":
         extras = 1;
         isLegalBall = false;
@@ -150,8 +140,10 @@ export async function generateDelivery(
     }
 
     const totalRuns = runs + extras;
+    const isFour = runs === 4 && !isWicket;
+    const isSix = runs === 6 && !isWicket;
 
-    // 6. Generate commentary from delivery data.
+    // 6. Generate commentary.
     let commentary = "";
 
     if (isWicket) {
@@ -166,15 +158,15 @@ export async function generateDelivery(
       commentary = `NO BALL! ${totalRuns} runs scored. The delivery does not count.`;
     } else if (runs === 0) {
       commentary = "Dot ball! No runs scored.";
-    } else if (runs === 4) {
+    } else if (isFour) {
       commentary = "FOUR! Excellent boundary shot.";
-    } else if (runs === 6) {
+    } else if (isSix) {
       commentary = "SIX! The ball sails over the boundary.";
     } else {
       commentary = `${runs} run${runs === 1 ? "" : "s"} scored.`;
     }
 
-    // 7. Save the delivery.
+    // 7. Save delivery.
     const delivery = await tx.delivery.create({
       data: {
         matchId,
@@ -186,6 +178,8 @@ export async function generateDelivery(
         extras,
         totalRuns,
         isWicket,
+        isFour,
+        isSix,
         wicketType,
         isLegalBall,
         commentary,
@@ -199,14 +193,17 @@ export async function generateDelivery(
         0
       ) + totalRuns;
 
-    const legalBalls = previousLegalBalls + (isLegalBall ? 1 : 0);
-    const wickets = previousWickets + (isWicket ? 1 : 0);
+    const legalBalls =
+      previousLegalBalls + (isLegalBall ? 1 : 0);
+
+    const wickets =
+      previousWickets + (isWicket ? 1 : 0);
 
     const inningsComplete =
       legalBalls >= MAX_OVERS * 6 ||
       wickets >= MAX_WICKETS;
 
-    // 9. Check whether the second innings has finished.
+    // 9. Check second innings target.
     let targetReached = false;
 
     if (innings === 2) {
@@ -230,43 +227,45 @@ export async function generateDelivery(
       }
     }
 
-    // 10. Determine whether this over is finished.
-    // Wides and no-balls do not complete an over.
-    // An innings ending early also settles its final partial over.
+    // 10. Check whether this over has finished.
     const overFinished =
       (isLegalBall && legalBalls > 0 && legalBalls % 6 === 0) ||
       inningsComplete ||
       targetReached;
 
-    // 11. Automatically score predictions for the completed over.
+    // 11. Score exact-over predictions.
     if (overFinished) {
-      const overResult = await tx.delivery.aggregate({
+      const actualDeliveries = await tx.delivery.findMany({
         where: {
           matchId,
           innings,
           over,
         },
-        _sum: {
+        select: {
           totalRuns: true,
+          isFour: true,
+          isSix: true,
+          isWicket: true,
         },
       });
 
-      const actualRuns = overResult._sum.totalRuns ?? 0;
+      const actualRuns = actualDeliveries.reduce(
+        (total, item) => total + item.totalRuns,
+        0
+      );
 
-      const buckets = [
-        "ZERO_TO_FIVE",
-        "SIX_TO_TEN",
-        "ELEVEN_PLUS",
-      ] as const;
+      const actualFours = actualDeliveries.filter(
+        (item) => item.isFour
+      ).length;
 
-      const actualBucketIndex =
-        actualRuns <= 5
-          ? 0
-          : actualRuns <= 10
-            ? 1
-            : 2;
+      const actualSixes = actualDeliveries.filter(
+        (item) => item.isSix
+      ).length;
 
-      // Prediction over is one-based; delivery over is zero-based.
+      const actualWicket = actualDeliveries.some(
+        (item) => item.isWicket
+      );
+
       const predictions = await tx.prediction.findMany({
         where: {
           matchId,
@@ -275,22 +274,34 @@ export async function generateDelivery(
         },
       });
 
-      // Score each user's prediction.
       for (const prediction of predictions) {
-        const predictedBucketIndex = buckets.indexOf(
-          prediction.bucket as (typeof buckets)[number]
+        const runsDifference = Math.abs(
+          prediction.predictedRuns - actualRuns
         );
 
-        const distance = Math.abs(
-          predictedBucketIndex - actualBucketIndex
-        );
+        const runPoints =
+          runsDifference === 0
+            ? 10
+            : runsDifference === 1
+              ? 7
+              : runsDifference === 2
+                ? 4
+                : 0;
+
+        const fourPoints =
+          prediction.predictedFours === actualFours ? 5 : 0;
+
+        const sixPoints =
+          prediction.predictedSixes === actualSixes ? 5 : 0;
+
+        const wicketPoints =
+          prediction.predictedWicket === actualWicket ? 5 : 0;
 
         const points =
-          distance === 0
-            ? 10
-            : distance === 1
-              ? 3
-              : 0;
+          runPoints +
+          fourPoints +
+          sixPoints +
+          wicketPoints;
 
         await tx.prediction.update({
           where: { id: prediction.id },

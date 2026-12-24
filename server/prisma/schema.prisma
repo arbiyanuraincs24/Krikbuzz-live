@@ -68,6 +68,8 @@ model Delivery {
   extras      Int      @default(0)
   totalRuns   Int      @default(0)
   isWicket    Boolean  @default(false)
+  isFour      Boolean  @default(false)
+  isSix       Boolean  @default(false)
   wicketType  String?
   isLegalBall Boolean  @default(true)
   commentary  String?
@@ -80,14 +82,23 @@ model Delivery {
 }
 
 model Prediction {
-  id        String           @id @default(uuid())
-  userId    String
-  matchId   String
-  innings   Int
-  over      Int
-  bucket    PredictionBucket
-  points    Int              @default(0)
-  createdAt DateTime         @default(now())
+  id              String   @id @default(uuid())
+  userId          String
+  matchId         String
+  innings         Int
+  over            Int
+
+  // New exact-over predictions
+  predictedRuns   Int      @default(0)
+  predictedFours  Int      @default(0)
+  predictedSixes  Int      @default(0)
+  predictedWicket Boolean  @default(false)
+
+  // Retained temporarily for compatibility with old records
+  bucket          PredictionBucket?
+
+  points          Int      @default(0)
+  createdAt       DateTime @default(now())
 
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
   match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)

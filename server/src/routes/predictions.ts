@@ -5,14 +5,62 @@ import { authenticate } from "../middleware/auth.ts";
 
 const router = express.Router();
 
-const VALID_BUCKETS = [
-  "ZERO_TO_FIVE",
-  "SIX_TO_TEN",
-  "ELEVEN_PLUS",
-] as const;
-
 const MAX_OVERS = 20;
 const MAX_WICKETS = 10;
+
+// GET /api/predictions/leaderboard
+// Overall leaderboard across all matches.
+// IMPORTANT: Keep this route before /:matchId.
+router.get("/leaderboard", authenticate, async (_req, res) => {
+  try {
+    const leaderboard = await prisma.prediction.groupBy({
+      by: ["userId"],
+      _sum: {
+        points: true,
+      },
+      orderBy: {
+        _sum: {
+          points: "desc",
+        },
+      },
+    });
+
+    const userIds = leaderboard.map((entry) => entry.userId);
+
+    const users = await prisma.user.findMany({
+      where: {
+        id: { in: userIds },
+        role: "FAN",
+      },
+      select: {
+        id: true,
+        name: true,
+      },
+    });
+
+    const userMap = new Map(
+      users.map((user) => [user.id, user.name])
+    );
+
+    const fanLeaderboard = leaderboard
+      .filter((entry) => userMap.has(entry.userId))
+      .map((entry, index) => ({
+        rank: index + 1,
+        userId: entry.userId,
+        name: userMap.get(entry.userId) ?? "Unknown",
+        points: entry._sum.points ?? 0,
+      }));
+
+    res.json({
+      leaderboard: fanLeaderboard,
+    });
+  } catch (error) {
+    console.error("Overall leaderboard error:", error);
+    res.status(500).json({
+      error: "Unable to fetch overall leaderboard",
+    });
+  }
+});
 
 // GET /api/predictions/:matchId
 router.get("/:matchId", authenticate, async (req, res) => {
@@ -22,7 +70,7 @@ router.get("/:matchId", authenticate, async (req, res) => {
 
     const match = await prisma.match.findUnique({
       where: { id: matchId },
-      select: { id: true },
+      select: { id: true, status: true },
     });
 
     if (!match) {
@@ -30,15 +78,78 @@ router.get("/:matchId", authenticate, async (req, res) => {
       return;
     }
 
-    const predictions = await prisma.prediction.findMany({
-      where: { matchId, userId },
-      orderBy: [{ innings: "asc" }, { over: "asc" }],
-    });
+    const [predictions, deliveries] = await Promise.all([
+      prisma.prediction.findMany({
+        where: { matchId, userId },
+        orderBy: [{ innings: "asc" }, { over: "asc" }],
+      }),
 
-    res.json({ predictions });
+      prisma.delivery.findMany({
+        where: { matchId },
+        select: {
+          innings: true,
+          over: true,
+          isLegalBall: true,
+          isWicket: true,
+        },
+        orderBy: { seq: "asc" },
+      }),
+    ]);
+
+    const firstInningsDeliveries = deliveries.filter(
+      (delivery) => delivery.innings === 1
+    );
+
+    const firstInningsLegalBalls = firstInningsDeliveries.filter(
+      (delivery) => delivery.isLegalBall
+    ).length;
+
+    const firstInningsWickets = firstInningsDeliveries.filter(
+      (delivery) => delivery.isWicket
+    ).length;
+
+    const firstInningsComplete =
+      firstInningsLegalBalls >= MAX_OVERS * 6 ||
+      firstInningsWickets >= MAX_WICKETS;
+
+    const currentInnings = firstInningsComplete ? 2 : 1;
+
+    const currentDeliveries = deliveries.filter(
+      (delivery) => delivery.innings === currentInnings
+    );
+
+    const legalBalls = currentDeliveries.filter(
+      (delivery) => delivery.isLegalBall
+    ).length;
+
+    const wickets = currentDeliveries.filter(
+      (delivery) => delivery.isWicket
+    ).length;
+
+    const inningsComplete =
+      legalBalls >= MAX_OVERS * 6 ||
+      wickets >= MAX_WICKETS;
+
+    const upcomingOver = Math.floor(legalBalls / 6) + 1;
+
+    const overAlreadyStarted = currentDeliveries.some(
+      (delivery) => delivery.over === upcomingOver - 1
+    );
+
+    res.json({
+      predictions,
+      currentInnings,
+      upcomingOver,
+      canPredict:
+        match.status === "LIVE" &&
+        !inningsComplete &&
+        !overAlreadyStarted,
+    });
   } catch (error) {
     console.error("Get predictions error:", error);
-    res.status(500).json({ error: "Unable to fetch predictions" });
+    res.status(500).json({
+      error: "Unable to fetch predictions",
+    });
   }
 });
 
@@ -55,19 +166,42 @@ router.post("/:matchId", authenticate, async (req, res) => {
       return;
     }
 
-    const { innings, over, bucket } = req.body ?? {};
+    const {
+      innings,
+      over,
+      predictedRuns,
+      predictedFours,
+      predictedSixes,
+      predictedWicket,
+    } = req.body ?? {};
 
     if (
       !Number.isInteger(innings) ||
       ![1, 2].includes(innings) ||
       !Number.isInteger(over) ||
-      over < 0 ||
-      over >= MAX_OVERS ||
-      !VALID_BUCKETS.includes(bucket)
+      over < 1 ||
+      over > MAX_OVERS ||
+      !Number.isInteger(predictedRuns) ||
+      predictedRuns < 0 ||
+      predictedRuns > 100 ||
+      !Number.isInteger(predictedFours) ||
+      predictedFours < 0 ||
+      predictedFours > 6 ||
+      !Number.isInteger(predictedSixes) ||
+      predictedSixes < 0 ||
+      predictedSixes > 6 ||
+      typeof predictedWicket !== "boolean"
     ) {
       res.status(400).json({
-        error: "Valid innings, over and prediction bucket are required",
-        allowedBuckets: VALID_BUCKETS,
+        error:
+          "Valid innings, over, runs, fours, sixes and wicket prediction are required",
+      });
+      return;
+    }
+
+    if (predictedFours + predictedSixes > 6) {
+      res.status(400).json({
+        error: "Total predicted fours and sixes cannot exceed 6",
       });
       return;
     }
@@ -89,7 +223,6 @@ router.post("/:matchId", authenticate, async (req, res) => {
       return;
     }
 
-    // Read the complete match delivery history.
     const deliveries = await prisma.delivery.findMany({
       where: { matchId },
       select: {
@@ -100,9 +233,6 @@ router.post("/:matchId", authenticate, async (req, res) => {
       },
       orderBy: { seq: "asc" },
     });
-
-    // Determine the current innings from delivery history.
-    let currentInnings = 1;
 
     const firstInningsDeliveries = deliveries.filter(
       (delivery) => delivery.innings === 1
@@ -122,9 +252,7 @@ router.post("/:matchId", authenticate, async (req, res) => {
       firstInningsLegalBalls >= MAX_OVERS * 6 ||
       firstInningsWickets >= MAX_WICKETS;
 
-    if (firstInningsComplete) {
-      currentInnings = 2;
-    }
+    const currentInnings = firstInningsComplete ? 2 : 1;
 
     if (innings !== currentInnings) {
       res.status(409).json({
@@ -155,8 +283,9 @@ router.post("/:matchId", authenticate, async (req, res) => {
       return;
     }
 
-    // The upcoming over is calculated from legal balls.
-    const upcomingOver = Math.ceil(legalBalls / 6);
+    // Prediction.over is one-based (1 to 20).
+    // Delivery.over is zero-based (0 to 19).
+    const upcomingOver = Math.floor(legalBalls / 6) + 1;
 
     if (over !== upcomingOver) {
       res.status(409).json({
@@ -167,9 +296,9 @@ router.post("/:matchId", authenticate, async (req, res) => {
       return;
     }
 
-    // Also ensure no delivery has already started this over.
+    // Lock prediction as soon as the first delivery starts.
     const overAlreadyStarted = currentDeliveries.some(
-      (delivery) => delivery.over === upcomingOver
+      (delivery) => delivery.over === upcomingOver - 1
     );
 
     if (overAlreadyStarted) {
@@ -185,7 +314,10 @@ router.post("/:matchId", authenticate, async (req, res) => {
         matchId,
         innings: currentInnings,
         over: upcomingOver,
-        bucket,
+        predictedRuns,
+        predictedFours,
+        predictedSixes,
+        predictedWicket,
       },
     });
 

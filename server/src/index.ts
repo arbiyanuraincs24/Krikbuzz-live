@@ -12,7 +12,7 @@ import cricketDataRoutes from "./routes/cricketData.ts";
 import sportmonksRoutes from "./routes/sportmonks.ts";
 import predictionsRoutes from "./routes/predictions.ts";
 import { attachWebSocket } from "./websocket/hub.ts";
-
+import chatRoutes from "./routes/chat.ts";
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 
@@ -38,6 +38,7 @@ app.get("/api/health", (_req, res) => {
 // API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/matches", matchRoutes);
+app.use("/api/matches", chatRoutes);
 app.use("/api/predictions", predictionsRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/matches", simulationRoutes);

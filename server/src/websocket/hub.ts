@@ -5,6 +5,7 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { prisma } from "../config/prisma.ts";
 
+
 type DeliveryEvent = {
   id: string;
   matchId: string;
@@ -27,12 +28,32 @@ type BallEvent = {
   seq: number;
   [key: string]: unknown;
 };
+type CommentaryEvent = {
+  type: "commentary";
+  matchId: string;
+  seq: number;
+  commentary: string;
+};
+type ChatEvent = {
+  type: "chat";
+  message: {
+    id: string;
+    matchId: string;
+    text: string;
+    createdAt: Date;
+    user: {
+      id: string;
+      name: string;
+    };
+  };
+};
 
 type ClientState = {
   socket: WebSocket;
   matchId: string;
   replaying: boolean;
   pending: BallEvent[];
+  pendingChat: ChatEvent[];
   lastSent: number;
   isAlive: boolean;
 };
@@ -46,6 +67,19 @@ function sendEvent(state: ClientState, event: BallEvent) {
   state.lastSent = event.seq;
 }
 
+function sendChatEvent(state: ClientState, event: ChatEvent) {
+  if (state.socket.readyState !== WebSocket.OPEN) return;
+
+  state.socket.send(JSON.stringify(event));
+}
+function sendCommentaryEvent(
+  state: ClientState,
+  event: CommentaryEvent
+) {
+  if (state.socket.readyState !== WebSocket.OPEN) return;
+
+  state.socket.send(JSON.stringify(event));
+}
 export function broadcastBall(
   matchId: string,
   delivery: DeliveryEvent
@@ -62,6 +96,43 @@ export function broadcastBall(
       client.pending.push(event);
     } else if (event.seq > client.lastSent) {
       sendEvent(client, event);
+    }
+  }
+}
+export function broadcastCommentary(
+  matchId: string,
+  seq: number,
+  commentary: string
+) {
+  const event: CommentaryEvent = {
+    type: "commentary",
+    matchId,
+    seq,
+    commentary,
+  };
+
+  for (const client of clients) {
+    if (client.matchId !== matchId) continue;
+
+    sendCommentaryEvent(client, event);
+  }
+}
+export function broadcastChat(
+  matchId: string,
+  message: ChatEvent["message"]
+) {
+  const event: ChatEvent = {
+    type: "chat",
+    message,
+  };
+
+  for (const client of clients) {
+    if (client.matchId !== matchId) continue;
+
+    if (client.replaying) {
+      client.pendingChat.push(event);
+    } else {
+      sendChatEvent(client, event);
     }
   }
 }
@@ -138,13 +209,13 @@ export function attachWebSocket(server: Server) {
         matchId,
         replaying: true,
         pending: [],
+        pendingChat: [],
         lastSent: since,
         isAlive: true,
       };
 
       clients.add(state);
 
-      // A pong means the connection is responsive.
       socket.on("pong", () => {
         state.isAlive = true;
       });
@@ -199,6 +270,15 @@ export function attachWebSocket(server: Server) {
           }
 
           state.pending = [];
+
+          // Deliver chat messages received during ball replay.
+          for (const event of state.pendingChat) {
+            if (socket.readyState !== WebSocket.OPEN) return;
+
+            sendChatEvent(state, event);
+          }
+
+          state.pendingChat = [];
           state.replaying = false;
         } catch (error) {
           console.error("WebSocket replay error:", error);

@@ -365,23 +365,49 @@ const getSportmonksScorecard = (fixture, inningKey) => {
       economy: Number(item.rate || 0),
     }));
 
-  const inningsNumber = Number(key.replace("S", ""));
 
-  const inningsSummary = (
-    Array.isArray(fixture.runs) ? fixture.runs : []
-  ).find(
-    (item) => Number(item.inning) === inningsNumber
-  );
+const inningsBalls = (
+  Array.isArray(fixture.balls) ? fixture.balls : []
+).filter((ball) => String(ball.scoreboard) === key);
 
-  return {
-    batting,
-    bowling,
-    fallOfWickets,
-    extras:
-      inningsSummary?.extra_runs ??
-      inningsSummary?.extras ??
-      null,
-  };
+const extras = inningsBalls.reduce(
+  (total, ball) => {
+    const score = ball.score || {};
+    const name = String(score.name || "").toLowerCase();
+
+    const isWide = name.includes("wide");
+
+    const wides = isWide
+      ? Number(score.runs || 0)
+      : 0;
+
+    const noBalls = Number(score.noball_runs || 0);
+    const byes = Number(score.bye || 0);
+    const legByes = Number(score.leg_bye || 0);
+
+    return {
+      total: total.total + wides + noBalls + byes + legByes,
+      wides: total.wides + wides,
+      noBalls: total.noBalls + noBalls,
+      byes: total.byes + byes,
+      legByes: total.legByes + legByes,
+    };
+  },
+  {
+    total: 0,
+    wides: 0,
+    noBalls: 0,
+    byes: 0,
+    legByes: 0,
+  }
+);
+
+return {
+  batting,
+  bowling,
+  fallOfWickets,
+  extras,
+};
 };
 
 
@@ -569,6 +595,13 @@ function formatMatchDateTime(dateString) {
 function App() {
   const [activeTab, setActiveTab] = useState("ALL");
   const [activeNav, setActiveNav] = useState("Home");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [adminStats, setAdminStats] = useState(null);
+const [adminMatches, setAdminMatches] = useState([]);
+const [adminUsers, setAdminUsers] = useState([]);
+const [adminMessages, setAdminMessages] = useState([]);
+const [adminLoading, setAdminLoading] = useState(false);
+const [adminError, setAdminError] = useState("");
 const [authUser, setAuthUser] = useState(() => {
   try {
     return JSON.parse(localStorage.getItem("krikbuzz_user")) || null;
@@ -689,7 +722,117 @@ const handleLogout = () => {
   setAuthError("");
   setSelectedMatch(null);
 };
+// Block or unblock a fan chat message.
+const handleChatModeration = async (message) => {
+  try {
+    const token = localStorage.getItem("krikbuzz_token");
+    const nextBlockedStatus = !message.isBlocked;
 
+    const response = await fetch(
+      `${API_BASE}/api/admin/chat/${message.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          isBlocked: nextBlockedStatus,
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to update chat message.");
+    }
+
+    setAdminMessages((previousMessages) =>
+      previousMessages.map((item) =>
+        item.id === message.id
+          ? { ...item, isBlocked: nextBlockedStatus }
+          : item
+      )
+    );
+
+    setAdminStats((previousStats) => {
+      if (!previousStats) return previousStats;
+
+      return {
+        ...previousStats,
+        chat: {
+          ...previousStats.chat,
+          blocked:
+            previousStats.chat.blocked + (nextBlockedStatus ? 1 : -1),
+        },
+      };
+    });
+  } catch (error) {
+    alert(error.message || "Chat moderation failed.");
+  }
+};
+
+// Load admin dashboard data when the Admin page is opened.
+useEffect(() => {
+  if (activeNav !== "Admin" || authUser?.role !== "ADMIN") {
+    return;
+  }
+
+  let cancelled = false;
+
+  const loadAdminDashboard = async () => {
+    setAdminLoading(true);
+    setAdminError("");
+
+    try {
+      const token = localStorage.getItem("krikbuzz_token");
+
+      const headers = {
+        Authorization: `Bearer ${token}`,
+      };
+
+      const endpoints = [
+        `${API_BASE}/api/admin/stats`,
+        `${API_BASE}/api/admin/matches`,
+        `${API_BASE}/api/admin/users`,
+        `${API_BASE}/api/admin/chat`,
+      ];
+
+      const responses = await Promise.all(
+        endpoints.map((url) => fetch(url, { headers }))
+      );
+
+      if (responses.some((response) => !response.ok)) {
+        throw new Error("Unable to load admin dashboard data.");
+      }
+
+      const [statsData, matchesData, usersData, chatData] =
+        await Promise.all(responses.map((response) => response.json()));
+
+      if (!cancelled) {
+        setAdminStats(statsData);
+        setAdminMatches(matchesData.matches || []);
+        setAdminUsers(usersData.users || []);
+        setAdminMessages(chatData.messages || []);
+      }
+    } catch (error) {
+      if (!cancelled) {
+        setAdminError(error.message || "Failed to load admin dashboard.");
+      }
+    } finally {
+      if (!cancelled) {
+        setAdminLoading(false);
+      }
+    }
+  };
+
+  loadAdminDashboard();
+
+  return () => {
+    cancelled = true;
+  };
+}, [activeNav, authUser]);
   /** @type {[Array<Object>, Function]} */
 const [matches, setMatches] = useState([]);
   const [scoreboards, setScoreboards] = useState({});
@@ -705,42 +848,138 @@ const [matches, setMatches] = useState([]);
   const [selectedDeliveries, setSelectedDeliveries] = useState([]);
   const [selectedDeliveryInnings, setSelectedDeliveryInnings] = useState("S2");
   const [detailsLoading, setDetailsLoading] = useState(false);
-// M4: Predictions and leaderboard
+// M5: Fan chat
+const [chatMessages, setChatMessages] = useState([]);
+const [chatText, setChatText] = useState("");
+const [chatLoading, setChatLoading] = useState(false);
+const [chatSending, setChatSending] = useState(false);
+const [chatError, setChatError] = useState("");
+// M5: Load fan chat history for the selected local match.
+useEffect(() => {
+  if (
+  !selectedMatch?.id ||
+  selectedMatch.source === "cricketdata"
+) {
+  return;
+}
+
+  let cancelled = false;
+
+  const loadChatHistory = async () => {
+    setChatLoading(true);
+    setChatError("");
+
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/matches/${selectedMatch.id}/chat`
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || "Unable to load chat.");
+      }
+
+      if (!cancelled) {
+        setChatMessages(data.messages || []);
+      }
+    } catch (error) {
+      if (!cancelled) {
+        setChatError(error.message);
+      }
+    } finally {
+      if (!cancelled) {
+        setChatLoading(false);
+      }
+    }
+  };
+
+  loadChatHistory();
+
+  return () => {
+    cancelled = true;
+  };
+}, [selectedMatch?.id, selectedMatch?.source]);
+  // M4: Predictions and leaderboard
 const [myPredictions, setMyPredictions] = useState([]);
 const [leaderboard, setLeaderboard] = useState([]);
-const [predictionBucket, setPredictionBucket] = useState("SIX_TO_TEN");
+const [overallLeaderboard, setOverallLeaderboard] = useState([]);
+const [overallLeaderboardLoading, setOverallLeaderboardLoading] = useState(false);
+const [overallLeaderboardError, setOverallLeaderboardError] = useState("");
+const [predictionRuns, setPredictionRuns] = useState("10");
+const [predictionFours, setPredictionFours] = useState("1");
+const [predictionSixes, setPredictionSixes] = useState("1");
+const [predictionWicket, setPredictionWicket] = useState(false);
+
 const [predictionOver, setPredictionOver] = useState("");
 const [predictionInnings, setPredictionInnings] = useState(1);
+const [predictionCanPredict, setPredictionCanPredict] = useState(false);
 const [predictionLoading, setPredictionLoading] = useState(false);
 const [predictionError, setPredictionError] = useState("");
 const [predictionMessage, setPredictionMessage] = useState("");
-const predictionScoreboard = selectedMatch?.id
-  ? scoreboards[selectedMatch.id]?.currentInnings
-  : null;
-
-const predictionLegalBalls = predictionScoreboard?.legalBalls ?? 0;
-const predictionCurrentInnings = predictionScoreboard?.innings ?? 1;
-
-// Load predictions and leaderboard for the selected local match
+// Load predictions and leaderboard
+// Load overall leaderboard when the Leaderboard page is opened.
 useEffect(() => {
-  if (
-    !selectedMatch?.id ||
-    selectedMatch.source === "sportmonks" ||
-    selectedMatch.source === "cricketdata" ||
-    !authUser
-  ) {
+  if (activeNav !== "Leaderboard" || !authUser) {
+    return;
+  }
+
+  let cancelled = false;
+
+  const loadOverallLeaderboard = async () => {
+    setOverallLeaderboardLoading(true);
+    setOverallLeaderboardError("");
+
+    try {
+      const token = localStorage.getItem("krikbuzz_token");
+
+      const response = await fetch(
+        `${API_BASE}/api/predictions/leaderboard`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || "Unable to load overall leaderboard."
+        );
+      }
+
+      if (!cancelled) {
+        setOverallLeaderboard(data.leaderboard || []);
+      }
+    } catch (error) {
+      if (!cancelled) {
+        setOverallLeaderboardError(
+          error.message || "Unable to load overall leaderboard."
+        );
+      }
+    } finally {
+      if (!cancelled) {
+        setOverallLeaderboardLoading(false);
+      }
+    }
+  };
+
+  loadOverallLeaderboard();
+
+  return () => {
+    cancelled = true;
+  };
+}, [activeNav, authUser]);
+useEffect(() => {
+  if (!selectedMatch?.id || !authUser) {
     return;
   }
 
   let cancelled = false;
 
   const loadPredictionData = async () => {
-    setPredictionInnings(predictionCurrentInnings);
-
-setPredictionOver(
-  String(Math.ceil(predictionLegalBalls / 6))
-);
-    setPredictionLoading(true);
     setPredictionError("");
 
     try {
@@ -778,17 +1017,21 @@ setPredictionOver(
       }
 
       if (!cancelled) {
+        setPredictionInnings(predictionsData.currentInnings ?? 1);
+        setPredictionOver(String(predictionsData.upcomingOver ?? 1));
+        setPredictionCanPredict(Boolean(predictionsData.canPredict));
+
         setMyPredictions(
-  Array.isArray(predictionsData.predictions)
-    ? predictionsData.predictions
-    : []
-);
+          Array.isArray(predictionsData.predictions)
+            ? predictionsData.predictions
+            : []
+        );
 
         setLeaderboard(
-  Array.isArray(leaderboardData.leaderboard)
-    ? leaderboardData.leaderboard
-    : []
-);
+          Array.isArray(leaderboardData.leaderboard)
+            ? leaderboardData.leaderboard
+            : []
+        );
       }
     } catch (error) {
       if (!cancelled) {
@@ -803,16 +1046,15 @@ setPredictionOver(
 
   loadPredictionData();
 
+  const predictionInterval = setInterval(() => {
+    loadPredictionData();
+  }, 10000);
+
   return () => {
     cancelled = true;
+    clearInterval(predictionInterval);
   };
-}, [
-  selectedMatch?.id,
-  selectedMatch?.source,
-  authUser,
-  predictionLegalBalls,
-  predictionCurrentInnings,
-]);
+}, [selectedMatch?.id, authUser]);
   const lastSeqRef = useRef({});
   const selectedMatchRef = useRef(null);
 
@@ -858,9 +1100,22 @@ const loadSportmonksDetails = useCallback(async (match) => {
     }
 
     const mappedMatch = mapSportmonksFixture(fixture);
+// Load chat only after the Sportmonks fixture is registered in Neon.
+const chatResponse = await fetch(
+  `${API_BASE}/api/matches/${mappedMatch.id}/chat`
+);
 
+if (chatResponse.ok) {
+  const chatData = await chatResponse.json();
+  setChatMessages(chatData.messages || []);
+} else {
+  console.error("Unable to load Sportmonks chat history.");
+}
     // Useful diagnostic: check whether player names are being returned.
-
+console.log(
+  "SAMPLE SPORTMONKS BALLS:",
+  JSON.stringify((fixture.balls || []).slice(0, 3), null, 2)
+);
 console.log(
   "WICKET DELIVERIES:",
   JSON.stringify(
@@ -908,7 +1163,65 @@ console.log(
       },
     }));
 
-    setSelectedDeliveries(mappedMatch.deliveries);
+    // Load database deliveries containing saved AI commentary.
+let deliveriesWithCommentary = mappedMatch.deliveries;
+
+try {
+  const savedDeliveriesResponse = await fetch(
+    `${API_BASE}/api/matches/${mappedMatch.id}/balls?since=0`
+  );
+
+  if (savedDeliveriesResponse.ok) {
+    const savedDeliveries = await savedDeliveriesResponse.json();
+
+    if (Array.isArray(savedDeliveries)) {
+      const savedBySeq = new Map(
+        savedDeliveries.map((delivery) => [
+          Number(delivery.seq),
+          delivery,
+        ])
+      );
+
+      deliveriesWithCommentary = mappedMatch.deliveries.map(
+        (delivery) => {
+          const savedDelivery = savedBySeq.get(
+            Number(delivery.seq)
+          );
+
+          const sameInnings =
+            savedDelivery &&
+            Number(savedDelivery.innings) ===
+              Number(String(delivery.inningKey).replace("S", ""));
+
+          return sameInnings && savedDelivery.commentary
+            ? {
+                ...delivery,
+                commentary: savedDelivery.commentary,
+              }
+            : delivery;
+        }
+      );
+
+      console.log(
+        "AI COMMENTARY MERGE:",
+        deliveriesWithCommentary.filter(
+          (delivery) => delivery.commentary
+        ).length,
+        "of",
+        deliveriesWithCommentary.length,
+        "deliveries have commentary."
+      );
+    }
+  }
+} catch (commentaryError) {
+  console.error(
+    "Unable to load saved AI commentary:",
+    commentaryError
+  );
+}
+
+// Keep all original Sportmonks delivery details.
+setSelectedDeliveries(deliveriesWithCommentary);
 
     // Update the selected match as well as the match list.
     // This ensures the scorecard reads the detailed fixture,
@@ -959,11 +1272,16 @@ console.log(
         }
 
         const localMatches = await response.json();
+        const demoMatches = localMatches.filter(
+  (match) =>
+    !match.externalId &&
+    !String(match.id).startsWith("sportmonks-")
+);
 
         if (!active) return;
 
         const scoreboardResults = await Promise.all(
-          localMatches.map(async (match) => {
+          demoMatches.map(async (match) => {
             try {
               const scoreboardResponse = await fetch(
                 `${API_BASE}/api/matches/${match.id}/scoreboard`
@@ -991,7 +1309,7 @@ console.log(
           );
 
           return [
-            ...localMatches,
+            ...demoMatches,
             ...sportmonksMatches,
           ];
         });
@@ -1098,7 +1416,7 @@ console.log(
     const localLiveMatches = matches.filter(
       (match) =>
         match.status === "LIVE" &&
-        !["cricketdata", "sportmonks"].includes(match.source)
+         match.source !== "cricketdata"
     );
 
     const updateConnectionStatus = (matchId, status) => {
@@ -1185,7 +1503,41 @@ console.log(
       socket.onmessage = async (message) => {
         try {
           const event = JSON.parse(message.data);
+// M6.1: Handle AI-generated commentary.
+if (
+  event.type === "commentary" &&
+  typeof event.seq === "number" &&
+  typeof event.commentary === "string"
+) {
+  setSelectedDeliveries((previous) =>
+    previous.map((delivery) =>
+      delivery.seq === event.seq
+        ? {
+            ...delivery,
+            commentary: event.commentary,
+          }
+        : delivery
+    )
+  );
 
+  return;
+}
+          // M5: Handle real-time fan chat.
+          if (event.type === "chat" && event.message?.id) {
+            setChatMessages((previous) => {
+              const alreadyExists = previous.some(
+                (item) => item.id === event.message.id
+              );
+
+              if (alreadyExists) return previous;
+
+              return [...previous, event.message].slice(-100);
+            });
+
+            return;
+          }
+
+          // Handle existing live ball events.
           if (
             event.type !== "ball" ||
             typeof event.seq !== "number"
@@ -1305,8 +1657,12 @@ console.log(
 
   // Open selected match details.
   const openMatchDetails = async (match) => {
+    console.log("OPENED MATCH SOURCE:", match.source, match.id, match.title);
+
     setSelectedMatch(match);
-    setSelectedDeliveries([]);
+setSelectedDeliveries([]);
+setChatMessages([]);
+setChatError("");
 
     if (match.source === "sportmonks") {
       setDetailsLoading(true);
@@ -1327,6 +1683,61 @@ console.log(
     setSelectedDeliveries([]);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
+  // M5: Submit a fan chat message
+const submitChatMessage = async (event) => {
+  event.preventDefault();
+
+  if (!selectedMatch?.id || authUser?.role !== "FAN") {
+    return;
+  }
+
+  const messageText = chatText.trim();
+
+  if (!messageText || chatSending) return;
+
+  setChatSending(true);
+  setChatError("");
+
+  try {
+    const token = localStorage.getItem("krikbuzz_token");
+
+    const response = await fetch(
+      `${API_BASE}/api/matches/${selectedMatch.id}/chat`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          text: messageText,
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to send message.");
+    }
+
+    setChatText("");
+
+    setChatMessages((previous) => {
+      const alreadyExists = previous.some(
+        (item) => item.id === data.message.id
+      );
+
+      if (alreadyExists) return previous;
+
+      return [...previous, data.message].slice(-100);
+    });
+  } catch (error) {
+    setChatError(error.message || "Unable to send message.");
+  } finally {
+    setChatSending(false);
+  }
+};
 // Submit a prediction for the selected match
 const submitPrediction = async () => {
   if (!selectedMatch?.id) return;
@@ -1354,7 +1765,10 @@ const submitPrediction = async () => {
         body: JSON.stringify({
           innings: Number(predictionInnings),
           over: Number(predictionOver),
-          bucket: predictionBucket,
+          predictedRuns: Number(predictionRuns),
+          predictedFours: Number(predictionFours),
+          predictedSixes: Number(predictionSixes),
+          predictedWicket: predictionWicket,
         }),
       }
     );
@@ -1375,17 +1789,15 @@ const submitPrediction = async () => {
 
     setPredictionMessage("Your prediction was submitted successfully!");
 
-    // Refresh predictions and leaderboard
     const headers = {
       Authorization: `Bearer ${token}`,
     };
 
     const [predictionsResponse, leaderboardResponse] =
       await Promise.all([
-        fetch(
-          `${API_BASE}/api/predictions/${selectedMatch.id}`,
-          { headers }
-        ),
+        fetch(`${API_BASE}/api/predictions/${selectedMatch.id}`, {
+          headers,
+        }),
         fetch(
           `${API_BASE}/api/predictions/${selectedMatch.id}/leaderboard`,
           { headers }
@@ -1394,16 +1806,12 @@ const submitPrediction = async () => {
 
     if (predictionsResponse.ok) {
       const predictionsData = await predictionsResponse.json();
-      setMyPredictions(
-        Array.isArray(predictionsData) ? predictionsData : []
-      );
+      setMyPredictions(predictionsData.predictions || []);
     }
 
     if (leaderboardResponse.ok) {
       const leaderboardData = await leaderboardResponse.json();
-      setLeaderboard(
-        Array.isArray(leaderboardData) ? leaderboardData : []
-      );
+      setLeaderboard(leaderboardData.leaderboard || []);
     }
   } catch (error) {
     setPredictionError(error.message);
@@ -1721,9 +2129,21 @@ if (!isAuthenticated) {
               <small>LIVE CRICKET. LIVE PASSION.</small>
             </span>
           </a>
-
+<button
+  className="mobile-menu-button"
+  onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+  aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
+  aria-expanded={mobileMenuOpen}
+>
+  {mobileMenuOpen ? "✕" : "☰"}
+</button>
           <nav className="nav-links">
-            {["Home", "Matches", "Series", "News"].map((item) => (
+            {[
+  "Home",
+  "Matches",
+  "Leaderboard",
+  ...(authUser?.role === "ADMIN" ? ["Admin"] : []),
+].map((item) => (
               <button
                 key={item}
                 className={
@@ -1738,7 +2158,28 @@ if (!isAuthenticated) {
               </button>
             ))}
           </nav>
-
+{mobileMenuOpen && (
+  <nav className="mobile-nav">
+    {[
+      "Home",
+      "Matches",
+      "Leaderboard",
+      ...(authUser?.role === "ADMIN" ? ["Admin"] : []),
+    ].map((item) => (
+      <button
+        key={item}
+        className={activeNav === item ? "mobile-nav-link active" : "mobile-nav-link"}
+        onClick={() => {
+          setActiveNav(item);
+          setMobileMenuOpen(false);
+          closeMatchDetails();
+        }}
+      >
+        {item}
+      </button>
+    ))}
+  </nav>
+)}
           {authUser ? (
   <div className="auth-user-menu">
     <span className="auth-user-name">
@@ -1764,8 +2205,218 @@ if (!isAuthenticated) {
       </header>
 
       <main className="main-container" id="home">
-        {!selectedMatch ? (
-          <>
+
+{activeNav === "Leaderboard" ? (
+  <section className="overall-leaderboard-page">
+    <div className="section-heading">
+      <div>
+        <div className="section-label">TOP FANS</div>
+        <h2>
+          Overall Leaderboard<span>.</span>
+        </h2>
+        <p>
+          Top fans ranked by prediction points across all matches.
+        </p>
+      </div>
+    </div>
+
+    <div className="overall-leaderboard-card">
+      {overallLeaderboardLoading ? (
+        <div className="empty-state">Loading leaderboard...</div>
+      ) : overallLeaderboardError ? (
+        <div className="empty-state">{overallLeaderboardError}</div>
+      ) : overallLeaderboard.length === 0 ? (
+        <div className="empty-state">
+          No leaderboard points yet. Be the first to make predictions!
+        </div>
+      ) : (
+        <div className="admin-table-wrapper">
+          <table className="admin-table">
+            <thead>
+              <tr>
+                <th>Rank</th>
+                <th>Fan</th>
+                <th>Total Points</th>
+              </tr>
+            </thead>
+            <tbody>
+              {overallLeaderboard.map((entry) => (
+                <tr key={entry.userId}>
+                  <td>
+                    {entry.rank <= 3
+                      ? ["🥇", "🥈", "🥉"][entry.rank - 1]
+                      : `#${entry.rank}`}
+                  </td>
+                  <td>
+                    <strong>{entry.name}</strong>
+                  </td>
+                  <td>
+                    <strong>{entry.points}</strong>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  </section>
+) : activeNav === "Admin" && authUser?.role === "ADMIN" ? (
+  <section className="admin-dashboard">
+    <div className="section-heading">
+      <div>
+        <div className="section-label">CONTROL CENTER</div>
+        <h2>Admin Dashboard<span>.</span></h2>
+        <p>Monitor users, matches, predictions and fan activity.</p>
+      </div>
+    </div>
+
+    {adminLoading ? (
+      <p>Loading admin dashboard...</p>
+    ) : adminError ? (
+      <p className="error-message">{adminError}</p>
+    ) : (
+      <>
+        <div className="admin-stats-grid">
+          <article className="admin-stat-card">
+            <span>Total Users</span>
+            <strong>{adminStats?.users?.total ?? 0}</strong>
+            <small>
+              {adminStats?.users?.fans ?? 0} fans · {adminStats?.users?.admins ?? 0} admins
+            </small>
+          </article>
+
+          <article className="admin-stat-card">
+            <span>Total Matches</span>
+            <strong>{adminStats?.matches?.total ?? 0}</strong>
+            <small>
+              {adminStats?.matches?.live ?? 0} live
+            </small>
+          </article>
+
+          <article className="admin-stat-card">
+            <span>Deliveries</span>
+            <strong>{adminStats?.deliveries ?? 0}</strong>
+            <small>Recorded ball-by-ball</small>
+          </article>
+
+          <article className="admin-stat-card">
+            <span>Predictions</span>
+            <strong>{adminStats?.predictions ?? 0}</strong>
+            <small>Fan predictions submitted</small>
+          </article>
+
+          <article className="admin-stat-card">
+            <span>Chat Messages</span>
+            <strong>{adminStats?.chat?.total ?? 0}</strong>
+            <small>
+              {adminStats?.chat?.blocked ?? 0} blocked
+            </small>
+          </article>
+        </div>
+
+        <section className="admin-panel">
+          <h3>Match Management</h3>
+          {adminMatches.length === 0 ? (
+            <p>No matches available.</p>
+          ) : (
+            <div className="admin-table-wrapper">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Match</th>
+                    <th>Status</th>
+                    <th>Deliveries</th>
+                    <th>Predictions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {adminMatches.map((match) => (
+                    <tr key={match.id}>
+                      <td>
+                        <strong>{match.title}</strong>
+                        <small>{match.teamA} vs {match.teamB}</small>
+                      </td>
+                      <td>{match.status}</td>
+                      <td>{match._count?.deliveries ?? 0}</td>
+                      <td>{match._count?.predictions ?? 0}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="admin-panel">
+          <h3>Registered Users</h3>
+          {adminUsers.length === 0 ? (
+            <p>No users registered yet.</p>
+          ) : (
+            <div className="admin-table-wrapper">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Email</th>
+                    <th>Role</th>
+                    <th>Predictions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {adminUsers.map((user) => (
+                    <tr key={user.id}>
+                      <td>{user.name || "Unnamed"}</td>
+                      <td>{user.email}</td>
+                      <td>{user.role}</td>
+                      <td>{user._count?.predictions ?? 0}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="admin-panel">
+          <h3>Recent Fan Chat Messages</h3>
+          {adminMessages.length === 0 ? (
+            <p>No chat messages available.</p>
+          ) : (
+            <div className="admin-chat-list">
+              {adminMessages.slice(0, 20).map((message) => (
+  <article className="admin-chat-item" key={message.id}>
+    <div>
+      <strong>{message.user?.name || "Fan"}</strong>
+      <small>{message.match?.title || "Unknown match"}</small>
+    </div>
+
+    <p>{message.text}</p>
+
+    <div className="admin-chat-actions">
+      <span className={message.isBlocked ? "blocked-status" : "visible-status"}>
+        {message.isBlocked ? "Blocked" : "Visible"}
+      </span>
+
+      <button
+        type="button"
+        className={message.isBlocked ? "admin-unblock-btn" : "admin-block-btn"}
+        onClick={() => handleChatModeration(message)}
+      >
+        {message.isBlocked ? "Unblock" : "Block"}
+      </button>
+    </div>
+  </article>
+))}
+            </div>
+          )}
+        </section>
+      </>
+    )}
+  </section>
+) : !selectedMatch ? (
+  <>
+
             <section className="hero">
               <div className="hero-content">
                 <div className="eyebrow">
@@ -2307,7 +2958,18 @@ if (!isAuthenticated) {
             Batting statistics are not available for this innings.
           </div>
         )}
+<div className="scorecard-extras">
+  <div className="scorecard-subheading">Extras</div>
 
+  <div className="scorecard-extras-row">
+    <strong>{scorecard.extras.total}</strong>
+    <span>
+      (Wides {scorecard.extras.wides}, No Balls{" "}
+      {scorecard.extras.noBalls}, Byes {scorecard.extras.byes},
+      Leg Byes {scorecard.extras.legByes})
+    </span>
+  </div>
+</div>
         <div className="scorecard-subheading">Bowling</div>
 
         {scorecard.bowling.length > 0 ? (
@@ -2398,8 +3060,7 @@ if (!isAuthenticated) {
   );
 })()}
 {/* M4: PREDICTIONS AND LEADERBOARD */}
-{selectedMatch.source !== "sportmonks" &&
- selectedMatch.source !== "cricketdata" && (
+{selectedMatch && (
   <section className="predictions-section">
     <div className="section-heading">
       <div>
@@ -2411,42 +3072,77 @@ if (!isAuthenticated) {
       </div>
     </div>
 
-    {authUser?.role === "FAN" &&
-     selectedMatch.status === "LIVE" && (
-      <div className="prediction-form">
-        <div className="prediction-target">
-          <strong>Your prediction</strong>
-          <p>
-            Innings {predictionInnings} · Over {predictionOver}
-          </p>
-        </div>
+  {authUser?.role === "FAN" &&
+ selectedMatch.status === "LIVE" &&
+ !predictionLoading &&
+ predictionCanPredict && (
+  <div className="prediction-form">
+    <div className="prediction-target">
+      <strong>Your prediction</strong>
+      <p>
+        Innings {predictionInnings} · Over {predictionOver}
+      </p>
+    </div>
 
-        <label htmlFor="prediction-bucket">
-          Expected runs
-        </label>
+    <label htmlFor="prediction-runs">Expected total runs</label>
+    <input
+      id="prediction-runs"
+      type="number"
+      min="0"
+      max="100"
+      value={predictionRuns}
+      onChange={(event) => setPredictionRuns(event.target.value)}
+    />
 
-        <select
-          id="prediction-bucket"
-          value={predictionBucket}
-          onChange={(event) =>
-            setPredictionBucket(event.target.value)
-          }
-        >
-          <option value="ZERO_TO_FIVE">0–5 runs</option>
-          <option value="SIX_TO_TEN">6–10 runs</option>
-          <option value="ELEVEN_PLUS">11+ runs</option>
-        </select>
+    <label htmlFor="prediction-fours">Expected fours</label>
+    <input
+      id="prediction-fours"
+      type="number"
+      min="0"
+      max="6"
+      value={predictionFours}
+      onChange={(event) => setPredictionFours(event.target.value)}
+    />
 
-        <button
-          type="button"
-          onClick={submitPrediction}
-          disabled={predictionLoading || predictionOver === ""}
-        >
-          {predictionLoading ? "Submitting..." : "Submit Prediction"}
-        </button>
-      </div>
-    )}
+    <label htmlFor="prediction-sixes">Expected sixes</label>
+    <input
+      id="prediction-sixes"
+      type="number"
+      min="0"
+      max="6"
+      value={predictionSixes}
+      onChange={(event) => setPredictionSixes(event.target.value)}
+    />
 
+    <label htmlFor="prediction-wicket">Will a wicket fall?</label>
+    <select
+      id="prediction-wicket"
+      value={predictionWicket ? "yes" : "no"}
+      onChange={(event) =>
+        setPredictionWicket(event.target.value === "yes")
+      }
+    >
+      <option value="no">No</option>
+      <option value="yes">Yes</option>
+    </select>
+
+    <button
+      type="button"
+      onClick={submitPrediction}
+      disabled={predictionLoading || predictionOver === ""}
+    >
+      {predictionLoading ? "Submitting..." : "Submit Prediction"}
+    </button>
+  </div>
+)}
+{authUser?.role === "FAN" &&
+ selectedMatch.status === "LIVE" &&
+ !predictionLoading &&
+ !predictionCanPredict && (
+  <p className="prediction-info">
+    Predictions are locked because this over has started or the innings has finished.
+  </p>
+)}
     {predictionError && (
       <p className="prediction-error">{predictionError}</p>
     )}
@@ -2463,7 +3159,9 @@ if (!isAuthenticated) {
       ) : myPredictions.length === 0 ? (
         <p>No predictions submitted yet.</p>
       ) : (
-        myPredictions.map((prediction) => (
+        myPredictions
+  .filter((prediction) => prediction.over >= 1)
+  .map((prediction) => (
           <div
             className="prediction-row"
             key={prediction.id}
@@ -2471,7 +3169,12 @@ if (!isAuthenticated) {
             <span>
               Innings {prediction.innings} · Over {prediction.over}
             </span>
-            <strong>{prediction.bucket.replaceAll("_", " ")}</strong>
+           <strong>
+  Runs: {prediction.predictedRuns} ·
+  Fours: {prediction.predictedFours} ·
+  Sixes: {prediction.predictedSixes} ·
+  Wicket: {prediction.predictedWicket ? "Yes" : "No"}
+</strong>
             <span>{prediction.points} points</span>
           </div>
         ))
@@ -2498,6 +3201,79 @@ if (!isAuthenticated) {
 )}
             <div className="section-heading">
               <div>
+              {/* M5: FAN CHAT */}
+{selectedMatch.source !== "cricketdata" && (
+    <section className="chat-section">
+      <div className="section-heading">
+        <div>
+          <div className="section-label">FAN ZONE</div>
+          <h2>
+            Live Fan Chat<span>.</span>
+          </h2>
+          <p>Discuss the match with other Krikbuzz fans.</p>
+        </div>
+      </div>
+
+      <div className="chat-panel">
+        <div className="chat-messages">
+          {chatLoading ? (
+            <p>Loading chat...</p>
+          ) : chatMessages.length === 0 ? (
+            <p>No messages yet. Start the conversation!</p>
+          ) : (
+            chatMessages.map((message) => (
+              <div className="chat-message" key={message.id}>
+                <div className="chat-message-meta">
+                  <strong>{message.user?.name || "Fan"}</strong>
+                  <span>
+                    {message.createdAt
+                      ? new Date(message.createdAt).toLocaleTimeString(
+                          "en-IN",
+                          {
+                            hour: "numeric",
+                            minute: "2-digit",
+                          }
+                        )
+                      : ""}
+                  </span>
+                </div>
+
+                <p>{message.text}</p>
+              </div>
+            ))
+          )}
+        </div>
+
+        {authUser?.role === "FAN" ? (
+          <form className="chat-form" onSubmit={submitChatMessage}>
+            <input
+              className="chat-input"
+              type="text"
+              value={chatText}
+              onChange={(event) => setChatText(event.target.value)}
+              placeholder="Share your thoughts..."
+              maxLength={500}
+              disabled={chatSending}
+            />
+
+            <button
+              className="chat-submit"
+              type="submit"
+              disabled={chatSending || !chatText.trim()}
+            >
+              {chatSending ? "Sending..." : "Send"}
+            </button>
+          </form>
+        ) : (
+          <p className="chat-notice">
+            Sign in with a fan account to send messages.
+          </p>
+        )}
+
+        {chatError && <p className="chat-error">{chatError}</p>}
+      </div>
+    </section>
+  )}
                 <div className="section-label">BALL BY BALL</div>
                 <h2>
                   {selectedMatch.source === "sportmonks"
