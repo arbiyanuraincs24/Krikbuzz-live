@@ -74,7 +74,7 @@ router.post(
       const delivery = await generateDelivery(
         matchId,
         scenario
-      );
+      ); 
       // M6.1: Generate AI commentary after the delivery is saved.
 void (async () => {
   try {

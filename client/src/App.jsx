@@ -6,6 +6,7 @@ import {
   useCallback,
 } from "react";
 import "./App.css";
+import RecordsPage from "./RecordsPage";
 
 const API_BASE = "http://localhost:5000";
 
@@ -602,6 +603,10 @@ const [adminUsers, setAdminUsers] = useState([]);
 const [adminMessages, setAdminMessages] = useState([]);
 const [adminLoading, setAdminLoading] = useState(false);
 const [adminError, setAdminError] = useState("");
+const [scoreMatchId, setScoreMatchId] = useState("");
+const [scoreSubmitting, setScoreSubmitting] = useState(false);
+const [scoreMessage, setScoreMessage] = useState("");
+const [scoreError, setScoreError] = useState("");
 const [authUser, setAuthUser] = useState(() => {
   try {
     return JSON.parse(localStorage.getItem("krikbuzz_user")) || null;
@@ -772,7 +777,77 @@ const handleChatModeration = async (message) => {
     alert(error.message || "Chat moderation failed.");
   }
 };
+// Add a delivery from the admin dashboard.
+const handleAddDelivery = async (scenario) => {
+  if (!scoreMatchId) {
+    setScoreError("Please select a live match first.");
+    setScoreMessage("");
+    return;
+  }
 
+  setScoreSubmitting(true);
+  setScoreError("");
+  setScoreMessage("");
+
+  try {
+    const token = localStorage.getItem("krikbuzz_token");
+
+    const response = await fetch(
+      `${API_BASE}/api/matches/${scoreMatchId}/simulate`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ scenario }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to add delivery.");
+    }
+
+    setScoreMessage(
+      `${scenario.toUpperCase()} delivery added successfully.`
+    );
+
+    // Refresh the admin match list and delivery count.
+    const matchesResponse = await fetch(
+      `${API_BASE}/api/admin/matches`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    if (matchesResponse.ok) {
+      const matchesData = await matchesResponse.json();
+      setAdminMatches(matchesData.matches || []);
+    }
+
+    // Refresh the dashboard statistics.
+    const statsResponse = await fetch(
+      `${API_BASE}/api/admin/stats`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+
+    if (statsResponse.ok) {
+      setAdminStats(await statsResponse.json());
+    }
+  } catch (error) {
+    setScoreError(error.message || "Failed to add delivery.");
+  } finally {
+    setScoreSubmitting(false);
+  }
+};
 // Load admin dashboard data when the Admin page is opened.
 useEffect(() => {
   if (activeNav !== "Admin" || authUser?.role !== "ADMIN") {
@@ -835,12 +910,78 @@ useEffect(() => {
 }, [activeNav, authUser]);
   /** @type {[Array<Object>, Function]} */
 const [matches, setMatches] = useState([]);
+const [selectedPlayer, setSelectedPlayer] = useState(null);
+const [playerProfileLoading, setPlayerProfileLoading] = useState(false);
+const [playerProfileError, setPlayerProfileError] = useState("");
+const loadPlayerProfile = async (playerId) => {
+  setSelectedPlayer(null);
+  setPlayerProfileLoading(true);
+  setPlayerProfileError("");
+
+  try {
+    // Load the player's basic profile first.
+    const response = await fetch(
+      `${API_BASE}/api/players/${playerId}`
+    );
+
+    if (!response.ok) {
+      throw new Error("Unable to load player profile.");
+    }
+
+    const payload = await response.json();
+    const playerData = payload.data;
+
+    // Load career records separately.
+    // If career research fails, the basic profile still works.
+    let careerResearch = null;
+    let careerResearchAt = null;
+    let careerResearchCached = false;
+
+    try {
+      const careerResponse = await fetch(
+        `${API_BASE}/api/players/${playerId}/career-research`
+      );
+
+      if (careerResponse.ok) {
+        const careerPayload = await careerResponse.json();
+
+        if (careerPayload.success) {
+          careerResearch = careerPayload.data;
+          careerResearchAt = careerPayload.researchedAt;
+          careerResearchCached = careerPayload.cached;
+        }
+      }
+    } catch (careerError) {
+      console.error(
+        "Career research loading error:",
+        careerError
+      );
+    }
+
+    setSelectedPlayer({
+      ...playerData,
+      careerResearch,
+      careerResearchAt,
+      careerResearchCached,
+    });
+  } catch (error) {
+    console.error("Player profile loading error:", error);
+    setPlayerProfileError(
+      "Player profile is currently unavailable."
+    );
+  } finally {
+    setPlayerProfileLoading(false);
+  }
+};
   const [scoreboards, setScoreboards] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [connectionStatuses, setConnectionStatuses] = useState({});
 
   const [selectedMatch, setSelectedMatch] = useState(null);
+  const [matchSquad, setMatchSquad] = useState([]);
+const [squadLoading, setSquadLoading] = useState(false);
+const [squadError, setSquadError] = useState("");
   const sportmonksResult =
   selectedMatch?.source === "sportmonks" && selectedMatch.rawMatch
     ? getSportmonksMatchResult(selectedMatch.rawMatch)
@@ -854,6 +995,12 @@ const [chatText, setChatText] = useState("");
 const [chatLoading, setChatLoading] = useState(false);
 const [chatSending, setChatSending] = useState(false);
 const [chatError, setChatError] = useState("");
+
+// Ask the Match AI
+const [askQuestion, setAskQuestion] = useState("");
+const [askAnswer, setAskAnswer] = useState("");
+const [askLoading, setAskLoading] = useState(false);
+const [askError, setAskError] = useState("");
 // M5: Load fan chat history for the selected local match.
 useEffect(() => {
   if (
@@ -1100,6 +1247,35 @@ const loadSportmonksDetails = useCallback(async (match) => {
     }
 
     const mappedMatch = mapSportmonksFixture(fixture);
+    // Fetch the squad after the backend syncs the Sportmonks fixture.
+setSquadLoading(true);
+setSquadError("");
+
+try {
+  const squadResponse = await fetch(
+    `${API_BASE}/api/players/match/${mappedMatch.id}/squad`
+  );
+
+  if (!squadResponse.ok) {
+    throw new Error("Unable to load match squad.");
+  }
+
+  const squadPayload = await squadResponse.json();
+
+  setMatchSquad(
+    Array.isArray(squadPayload.data) ? squadPayload.data : []
+  );
+} catch (squadFetchError) {
+  console.error("Match squad loading error:", squadFetchError);
+  setMatchSquad([]);
+  setSquadError("Squad information is currently unavailable.");
+} finally {
+  setSquadLoading(false);
+}
+    console.log(
+  "SPORTMONKS LINEUP SAMPLE:",
+  JSON.stringify(fixture.lineup || [], null, 2)
+);
 // Load chat only after the Sportmonks fixture is registered in Neon.
 const chatResponse = await fetch(
   `${API_BASE}/api/matches/${mappedMatch.id}/chat`
@@ -1275,7 +1451,8 @@ setSelectedDeliveries(deliveriesWithCommentary);
         const demoMatches = localMatches.filter(
   (match) =>
     !match.externalId &&
-    !String(match.id).startsWith("sportmonks-")
+    !String(match.id).startsWith("sportmonks-") &&
+    match.id !== "rcb-ipl-2026-final"
 );
 
         if (!active) return;
@@ -1738,6 +1915,54 @@ const submitChatMessage = async (event) => {
     setChatSending(false);
   }
 };
+
+// Ask the Match � use the selected match's database context.
+const submitAskQuestion = async (event) => {
+  event.preventDefault();
+
+  const question = askQuestion.trim();
+
+  if (!selectedMatch?.id || !question || askLoading) return;
+
+  const token = localStorage.getItem("krikbuzz_token");
+
+  if (!token) {
+    setAskError("Please sign in to use Ask the Match.");
+    return;
+  }
+
+  setAskLoading(true);
+  setAskError("");
+  setAskAnswer("");
+
+  try {
+    const response = await fetch(
+      `${API_BASE}/api/matches/${selectedMatch.id}/ask`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ question }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || "Unable to get an answer.");
+    }
+
+    setAskAnswer(data.answer || "No answer was returned.");
+    setAskQuestion("");
+  } catch (error) {
+    setAskError(error.message || "Something went wrong. Please try again.");
+  } finally {
+    setAskLoading(false);
+  }
+};
+
 // Submit a prediction for the selected match
 const submitPrediction = async () => {
   if (!selectedMatch?.id) return;
@@ -2142,6 +2367,7 @@ if (!isAuthenticated) {
   "Home",
   "Matches",
   "Leaderboard",
+  "Records",
   ...(authUser?.role === "ADMIN" ? ["Admin"] : []),
 ].map((item) => (
               <button
@@ -2164,6 +2390,7 @@ if (!isAuthenticated) {
       "Home",
       "Matches",
       "Leaderboard",
+      "Records",
       ...(authUser?.role === "ADMIN" ? ["Admin"] : []),
     ].map((item) => (
       <button
@@ -2206,7 +2433,302 @@ if (!isAuthenticated) {
 
       <main className="main-container" id="home">
 
-{activeNav === "Leaderboard" ? (
+{selectedPlayer || playerProfileLoading || playerProfileError ? (
+  <section className="player-profile-page">
+    <button
+      className="primary-button"
+      onClick={() => {
+        setSelectedPlayer(null);
+        setPlayerProfileError("");
+      }}
+    >
+      &larr; Back
+    </button>
+
+    {playerProfileLoading ? (
+      <div className="empty-state">
+        Loading player profile...
+      </div>
+    ) : playerProfileError ? (
+      <div className="empty-state">
+        {playerProfileError}
+      </div>
+    ) : selectedPlayer ? (
+      <>
+        <div className="player-profile-hero">
+          {selectedPlayer.imageUrl ? (
+            <img
+              src={selectedPlayer.imageUrl}
+              alt={selectedPlayer.name}
+              className="player-profile-image"
+            />
+          ) : (
+            <div className="player-profile-placeholder">
+              {selectedPlayer.name?.charAt(0) || "P"}
+            </div>
+          )}
+
+          <div className="player-profile-heading">
+            <div className="section-label">PLAYER PROFILE</div>
+            <h1>{selectedPlayer.name}</h1>
+            <p>
+              {selectedPlayer.country || "Country unavailable"}
+              {" · "}
+              {selectedPlayer.teamName || "Team unavailable"}
+            </p>
+            <span className="player-profile-role">
+              {selectedPlayer.role || "Player"}
+            </span>
+          </div>
+        </div>
+
+        <section className="player-profile-panel">
+          <div className="section-label">PLAYER INFORMATION</div>
+          <h2>Playing Style<span>.</span></h2>
+
+          <div className="player-profile-details">
+            <div>
+              <span>Batting Style</span>
+              <strong>{selectedPlayer.battingStyle || "Not available"}</strong>
+            </div>
+            <div>
+              <span>Bowling Style</span>
+              <strong>{selectedPlayer.bowlingStyle || "Not available"}</strong>
+            </div>
+            <div>
+              <span>Country</span>
+              <strong>{selectedPlayer.country || "Not available"}</strong>
+            </div>
+            <div>
+              <span>Team</span>
+              <strong>{selectedPlayer.teamName || "Not available"}</strong>
+            </div>
+          </div>
+        </section>
+
+        <section className="player-profile-panel">
+  <div className="section-label">CAREER RECORD</div>
+  <h2>Statistics<span>.</span></h2>
+
+  {selectedPlayer.careerResearch?.career?.length > 0 ? (
+    <p className="career-record-summary">
+      Career statistics are available below, grouped by cricket
+      format and sourced from Sportmonks.
+    </p>
+  ) : (
+    <p className="empty-state">
+      Career statistics are not available yet.
+    </p>
+  )}
+</section>
+
+<section className="player-profile-panel">
+  <div className="section-label">CAREER BREAKDOWN</div>
+  <h2>Career Statistics<span>.</span></h2>
+
+  <p className="career-research-source">
+    Source: Sportmonks
+    {selectedPlayer.careerResearchAt
+      ? ` · Retrieved ${new Date(
+          selectedPlayer.careerResearchAt
+        ).toLocaleDateString()}`
+      : ""}
+    {selectedPlayer.careerResearchCached ? " · Cached" : ""}
+  </p>
+
+  {selectedPlayer.careerResearch?.career?.length > 0 ? (
+    (() => {
+      const records = selectedPlayer.careerResearch.career;
+
+      const grouped = records.reduce((groups, record) => {
+        const format = record.type || "Other";
+
+        if (!groups[format]) {
+          groups[format] = [];
+        }
+
+        groups[format].push(record);
+        return groups;
+      }, {});
+
+      const sum = (items, getter) =>
+        items.reduce((total, item) => {
+          const value = Number(getter(item));
+          return total + (Number.isFinite(value) ? value : 0);
+        }, 0);
+
+      const formatNames = {
+        T20: "T20*",
+        T20I: "T20I",
+        ODI: "ODI",
+        Test: "Test",
+        "Test/5day": "Test",
+        "First Class": "1st Class",
+        "List A": "List A",
+      };
+
+      const rows = Object.entries(grouped).map(
+        ([format, seasons]) => {
+          const runs = sum(seasons, r => r.batting?.runs_scored);
+          const innings = sum(seasons, r => r.batting?.innings);
+          const notOuts = sum(seasons, r => r.batting?.not_outs);
+          const balls = sum(seasons, r => r.batting?.balls_faced);
+
+          const dismissals = innings - notOuts;
+
+          const highest = Math.max(
+            ...seasons.map(r =>
+              Number(r.batting?.highest_inning_score) || 0
+            )
+          );
+
+          const average =
+            dismissals > 0 ? runs / dismissals : null;
+
+          const strikeRate =
+            balls > 0 ? (runs / balls) * 100 : null;
+
+          return {
+            format,
+            matches: sum(seasons, r => r.batting?.matches),
+            innings,
+            notOuts,
+            runs,
+            highest:
+              seasons.some(
+                r => r.batting?.highest_inning_score != null
+              )
+                ? highest
+                : null,
+            average,
+            balls,
+            strikeRate,
+            hundreds: sum(seasons, r => r.batting?.hundreds),
+            fifties: sum(seasons, r => r.batting?.fifties),
+            fours: sum(seasons, r => r.batting?.four_x),
+            sixes: sum(seasons, r => r.batting?.six_x),
+          };
+        }
+      );
+
+      return (
+        <div className="career-table-wrapper">
+          <div className="career-table-scroll">
+            <table className="career-stats-table">
+              <thead>
+                <tr>
+                  <th>Format</th>
+                  <th>Matches</th>
+                  <th>Innings</th>
+                  <th>Not Outs</th>
+                  <th>Runs</th>
+                  <th>High Score</th>
+                  <th>Average</th>
+                  <th>Balls Faced</th>
+                  <th>Strike Rate</th>
+                  <th>100s</th>
+                  <th>50s</th>
+                  <th>4s</th>
+                  <th>6s</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {rows.map(row => (
+                  <tr key={row.format}>
+                    <td className="career-format-name">
+                      {formatNames[row.format] || row.format}
+                    </td>
+                    <td>{row.matches}</td>
+                    <td>{row.innings}</td>
+                    <td>{row.notOuts}</td>
+                    <td>{row.runs}</td>
+                    <td>
+                      {row.highest ?? "—"}
+                    </td>
+                    <td>
+                      {row.average != null
+                        ? row.average.toFixed(2)
+                        : "—"}
+                    </td>
+                    <td>{row.balls}</td>
+                    <td>
+                      {row.strikeRate != null
+                        ? row.strikeRate.toFixed(2)
+                        : "—"}
+                    </td>
+                    <td>{row.hundreds}</td>
+                    <td>{row.fifties}</td>
+                    <td>{row.fours}</td>
+                    <td>{row.sixes}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <p className="career-table-note">
+            * T20 includes records whose specific competition
+            could not be identified. Season records are grouped
+            by cricket format.
+          </p>
+        </div>
+      );
+    })()
+  ) : (
+    <p className="empty-state">
+      Career statistics are not available yet.
+    </p>
+  )}
+</section>
+
+        <section className="player-profile-panel">
+          <div className="section-label">MATCH RECORD</div>
+
+          <h2>Squad Appearances<span>.</span></h2>
+
+          {selectedPlayer.squads?.length > 0 ? (
+            <div className="player-profile-history">
+              {selectedPlayer.squads.map((squad) => (
+                <article
+                  className="player-profile-match"
+                  key={squad.id}
+                >
+                  <div>
+                    <strong>{squad.match?.title || "Cricket Match"}</strong>
+                    <span>
+                      {squad.match?.teamA} vs {squad.match?.teamB}
+                    </span>
+                    <small>
+                      {squad.match?.startTime
+                        ? new Date(squad.match.startTime).toLocaleDateString()
+                        : "Date unavailable"}
+                      {squad.match?.venue
+                        ? ` · ${squad.match.venue}`
+                        : ""}
+                    </small>
+                  </div>
+                  <div className="player-profile-match-tags">
+                    <span>{squad.match?.status || "Unknown"}</span>
+                    {squad.isCaptain && <span>Captain</span>}
+                    {squad.isWicketkeeper && <span>Wicketkeeper</span>}
+                    {squad.isSubstitute && <span>Substitute</span>}
+                  </div>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="empty-state">
+              No match history is available yet.
+            </p>
+          )}
+        </section>
+      </>
+    ) : null}
+  </section>
+) : activeNav === "Records" ? (
+  <RecordsPage />
+) : activeNav === "Leaderboard" ? (
   <section className="overall-leaderboard-page">
     <div className="section-heading">
       <div>
@@ -2347,7 +2869,59 @@ if (!isAuthenticated) {
             </div>
           )}
         </section>
+<section className="admin-panel">
+  <h3>Live Score Control</h3>
+  <p>Select a live match and record the next delivery.</p>
 
+  <select
+    value={scoreMatchId}
+    onChange={(event) => {
+      setScoreMatchId(event.target.value);
+      setScoreMessage("");
+      setScoreError("");
+    }}
+    disabled={scoreSubmitting}
+  >
+    <option value="">Select a live match</option>
+    {adminMatches
+  .filter((match) => match.id === "krikbuzz-demo-live")
+  .map((match) => (
+        <option key={match.id} value={match.id}>
+          {match.teamA} vs {match.teamB}
+        </option>
+      ))}
+  </select>
+
+  {scoreError && (
+    <p className="error-message">{scoreError}</p>
+  )}
+
+  {scoreMessage && (
+    <p className="success-message">{scoreMessage}</p>
+  )}
+
+  <div className="score-control-buttons">
+    {[
+      ["Dot", "dot"],
+      ["1 Run", "single"],
+      ["Four", "four"],
+      ["Six", "six"],
+      ["Wide", "wide"],
+      ["No Ball", "no-ball"],
+      ["Wicket", "wicket"],
+      ["Random", "random"],
+    ].map(([label, scenario]) => (
+      <button
+        key={scenario}
+        type="button"
+        disabled={!scoreMatchId || scoreSubmitting}
+        onClick={() => handleAddDelivery(scenario)}
+      >
+        {scoreSubmitting ? "Please wait..." : label}
+      </button>
+    ))}
+  </div>
+</section>
         <section className="admin-panel">
           <h3>Registered Users</h3>
           {adminUsers.length === 0 ? (
@@ -2877,188 +3451,299 @@ if (!isAuthenticated) {
     </section>
   );
 })()}
-
-{selectedMatch.source === "sportmonks" && (() => {
-  const scorecard = getSportmonksScorecard(
-    selectedMatch.rawMatch,
-    selectedDeliveryInnings
-  );
-
-  const inningsNumber = Number(
-    String(selectedDeliveryInnings).replace("S", "")
-  );
-
-  const inningsSummary =
-    scoreboards[selectedMatch.id]?.innings?.[inningsNumber - 1];
-
-  return (
-    <section className="scorecard-section">
-      <div className="section-heading">
-        <div>
-          <div className="section-label">FULL SCORECARD</div>
-          <h2>
-            Batting & Bowling<span>.</span>
-          </h2>
-          <p>Player statistics from the selected innings.</p>
-        </div>
+{selectedMatch.source === "sportmonks" && (
+  <section className="scorecard-section squad-section">
+    <div className="section-heading">
+      <div>
+        <div className="section-label">TEAM INFORMATION</div>
+        <h2>
+          Squads & Players<span>.</span>
+        </h2>
+        <p>Player information announced for this match.</p>
       </div>
+    </div>
 
-      <div className="scorecard-panel">
-        <div className="scorecard-header">
-          <h3>
-            {inningsSummary?.battingTeam || `Innings ${inningsNumber}`}
-          </h3>
-          <span>
-            {inningsSummary
-              ? `${inningsSummary.runs}/${inningsSummary.wickets} (${inningsSummary.overs} overs)`
-              : "Innings score unavailable"}
-          </span>
-        </div>
-
-        <div className="scorecard-subheading">Batting</div>
-
-        {scorecard.batting.length > 0 ? (
-          <div className="scorecard-table-wrap">
-            <table className="scorecard-table">
-              <thead>
-                <tr>
-                  <th>Batter</th>
-                  <th>R</th>
-                  <th>B</th>
-                  <th>4s</th>
-                  <th>6s</th>
-                  <th>SR</th>
-                </tr>
-              </thead>
-              <tbody>
-                {scorecard.batting.map((player, index) => (
-                  <tr key={player.id || index}>
-                    <td>
-                      {player.name}
-                      <span className="player-dismissal">
-                        {player.dismissal}
-                      </span>
-                    </td>
-                    <td className="number-cell">{player.runs}</td>
-                    <td>{player.balls}</td>
-                    <td>{player.fours}</td>
-                    <td>{player.sixes}</td>
-                    <td>
-                      {player.strikeRate
-                        ? player.strikeRate.toFixed(2)
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="scorecard-empty">
-            Batting statistics are not available for this innings.
-          </div>
-        )}
-<div className="scorecard-extras">
-  <div className="scorecard-subheading">Extras</div>
-
-  <div className="scorecard-extras-row">
-    <strong>{scorecard.extras.total}</strong>
-    <span>
-      (Wides {scorecard.extras.wides}, No Balls{" "}
-      {scorecard.extras.noBalls}, Byes {scorecard.extras.byes},
-      Leg Byes {scorecard.extras.legByes})
-    </span>
-  </div>
-</div>
-        <div className="scorecard-subheading">Bowling</div>
-
-        {scorecard.bowling.length > 0 ? (
-          <div className="scorecard-table-wrap">
-            <table className="scorecard-table">
-              <thead>
-                <tr>
-                  <th>Bowler</th>
-                  <th>O</th>
-                  <th>M</th>
-                  <th>R</th>
-                  <th>W</th>
-                  <th>Econ</th>
-                </tr>
-              </thead>
-              <tbody>
-                {scorecard.bowling.map((player, index) => (
-                  <tr key={player.id || index}>
-                    <td>{player.name}</td>
-                    <td>{player.overs}</td>
-                    <td>{player.maidens}</td>
-                    <td>{player.runs}</td>
-                    <td className="number-cell">{player.wickets}</td>
-                    <td>
-                      {player.economy
-                        ? player.economy.toFixed(2)
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="scorecard-empty">
-            Bowling statistics are not available for this innings.
-          </div>
-        )}
-
-<div className="scorecard-subheading">
-  Fall of Wickets
-</div>
-
-{scorecard.fallOfWickets.length > 0 ? (
-  <div className="fall-of-wickets">
-    {scorecard.fallOfWickets.map((wicket) => (
-      <div
-        className="fow-row"
-        key={wicket.id}
-      >
-        <div className="fow-number">
-          {wicket.wicket}
-        </div>
-
-        <div className="fow-details">
-          <strong>{wicket.batter}</strong>
-          <span>
-            {wicket.dismissal}
-          </span>
-        </div>
-
-        <div className="fow-score">
-          <strong>{wicket.score}</strong>
-          <span>{wicket.over} ov</span>
-        </div>
+    {squadLoading ? (
+      <div className="scorecard-empty">
+        Loading team squads...
       </div>
-    ))}
-  </div>
-) : (
-  <div className="scorecard-empty">
-    No wicket information available for this innings yet.
-  </div>
+    ) : squadError ? (
+      <div className="scorecard-empty">
+        {squadError}
+      </div>
+    ) : matchSquad.length === 0 ? (
+      <div className="scorecard-empty">
+        <strong>Squad not announced yet.</strong>
+        <p>
+          Official player information will appear here when
+          it becomes available from the data provider.
+        </p>
+      </div>
+    ) : (
+      <div className="squad-grid">
+        {[...new Set(
+          matchSquad
+            .map((item) => item.player?.teamName)
+            .filter(Boolean)
+        )].map((teamName) => {
+          const teamPlayers = matchSquad.filter(
+            (item) => item.player?.teamName === teamName
+          );
+
+          return (
+            <div className="scorecard-panel squad-team" key={teamName}>
+              <div className="scorecard-header">
+                <h3>{teamName}</h3>
+                <span>{teamPlayers.length} players</span>
+              </div>
+
+              <div className="squad-player-list">
+                {teamPlayers.map((item) => {
+                  const player = item.player;
+
+                  return (
+                    <div
+                      className="squad-player"
+                      key={item.id}
+                    >
+                      {player.imageUrl ? (
+                        <img
+                          className="squad-player-image"
+                          src={player.imageUrl}
+                          alt={player.name}
+                        />
+                      ) : (
+                        <div className="squad-player-placeholder">
+                          {player.name?.charAt(0) || "P"}
+                        </div>
+                      )}
+
+                      <div className="squad-player-info">
+                        <strong
+  className="squad-player-name"
+  onClick={() => loadPlayerProfile(player.id)}
+  role="button"
+  tabIndex={0}
+  onKeyDown={(event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      loadPlayerProfile(player.id);
+    }
+  }}
+>
+  {player.name}
+</strong>
+                        <span>{player.role || "Player"}</span>
+
+                        <div className="squad-player-tags">
+                          {item.isCaptain && (
+                            <span>Captain</span>
+                          )}
+
+                          {item.isWicketkeeper && (
+                            <span>Wicketkeeper</span>
+                          )}
+
+                          {item.isSubstitute && (
+                            <span>Substitute</span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    )}
+  </section>
 )}
 
-        <div className="scorecard-total">
-          <span>Innings total</span>
-          <span>
-            {inningsSummary
-              ? `${inningsSummary.runs}/${inningsSummary.wickets}`
-              : "Unavailable"}
-          </span>
-          <span>
-            Run rate: {inningsSummary?.runRate || "—"}
-          </span>
-        </div>
+{selectedMatch.source === "sportmonks" && (
+  <section className="scorecard-section">
+    <div className="section-heading">
+      <div>
+        <div className="section-label">FULL SCORECARD</div>
+        <h2>
+          Batting & Bowling<span>.</span>
+        </h2>
+        <p>Player statistics from the selected innings.</p>
       </div>
-    </section>
-  );
-})()}
+    </div>
+
+    {selectedMatch.status === "UPCOMING" ? (
+      <div className="scorecard-panel scorecard-empty upcoming-scorecard">
+        <strong>Match has not started yet.</strong>
+        <p>
+          The full scorecard, batting and bowling statistics,
+          extras and fall of wickets will appear here once
+          the match begins.
+        </p>
+      </div>
+    ) : (() => {
+      const scorecard = getSportmonksScorecard(
+        selectedMatch.rawMatch,
+        selectedDeliveryInnings
+      );
+
+      const inningsNumber = Number(
+        String(selectedDeliveryInnings).replace("S", "")
+      );
+
+      const inningsSummary =
+        scoreboards[selectedMatch.id]?.innings?.[inningsNumber - 1];
+
+      return (
+        <div className="scorecard-panel">
+          <div className="scorecard-header">
+            <h3>
+              {inningsSummary?.battingTeam || `Innings ${inningsNumber}`}
+            </h3>
+            <span>
+              {inningsSummary
+                ? `${inningsSummary.runs}/${inningsSummary.wickets} (${inningsSummary.overs} overs)`
+                : "Innings score unavailable"}
+            </span>
+          </div>
+
+          <div className="scorecard-subheading">Batting</div>
+
+          {scorecard.batting.length > 0 ? (
+            <div className="scorecard-table-wrap">
+              <table className="scorecard-table">
+                <thead>
+                  <tr>
+                    <th>Batter</th>
+                    <th>R</th>
+                    <th>B</th>
+                    <th>4s</th>
+                    <th>6s</th>
+                    <th>SR</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scorecard.batting.map((player, index) => (
+                    <tr key={player.id || index}>
+                      <td>
+                        {player.name}
+                        <span className="player-dismissal">
+                          {player.dismissal}
+                        </span>
+                      </td>
+                      <td className="number-cell">{player.runs}</td>
+                      <td>{player.balls}</td>
+                      <td>{player.fours}</td>
+                      <td>{player.sixes}</td>
+                      <td>
+                        {player.strikeRate
+                          ? player.strikeRate.toFixed(2)
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="scorecard-empty">
+              Batting statistics are not available for this innings.
+            </div>
+          )}
+
+          <div className="scorecard-extras">
+            <div className="scorecard-subheading">Extras</div>
+            <div className="scorecard-extras-row">
+              <strong>{scorecard.extras.total}</strong>
+              <span>
+                (Wides {scorecard.extras.wides}, No Balls{" "}
+                {scorecard.extras.noBalls}, Byes {scorecard.extras.byes},
+                Leg Byes {scorecard.extras.legByes})
+              </span>
+            </div>
+          </div>
+
+          <div className="scorecard-subheading">Bowling</div>
+
+          {scorecard.bowling.length > 0 ? (
+            <div className="scorecard-table-wrap">
+              <table className="scorecard-table">
+                <thead>
+                  <tr>
+                    <th>Bowler</th>
+                    <th>O</th>
+                    <th>M</th>
+                    <th>R</th>
+                    <th>W</th>
+                    <th>Econ</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scorecard.bowling.map((player, index) => (
+                    <tr key={player.id || index}>
+                      <td>{player.name}</td>
+                      <td>{player.overs}</td>
+                      <td>{player.maidens}</td>
+                      <td>{player.runs}</td>
+                      <td className="number-cell">{player.wickets}</td>
+                      <td>
+                        {player.economy
+                          ? player.economy.toFixed(2)
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="scorecard-empty">
+              Bowling statistics are not available for this innings.
+            </div>
+          )}
+
+          <div className="scorecard-subheading">Fall of Wickets</div>
+
+          {scorecard.fallOfWickets.length > 0 ? (
+            <div className="fall-of-wickets">
+              {scorecard.fallOfWickets.map((wicket) => (
+                <div className="fow-row" key={wicket.id}>
+                  <div className="fow-number">{wicket.wicket}</div>
+                  <div className="fow-details">
+                    <strong>{wicket.batter}</strong>
+                    <span>{wicket.dismissal}</span>
+                  </div>
+                  <div className="fow-score">
+                    <strong>{wicket.score}</strong>
+                    <span>{wicket.over} ov</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="scorecard-empty">
+              No wicket information available for this innings yet.
+            </div>
+          )}
+
+          <div className="scorecard-total">
+            <span>Innings total</span>
+            <span>
+              {inningsSummary
+                ? `${inningsSummary.runs}/${inningsSummary.wickets}`
+                : "Unavailable"}
+            </span>
+            <span>
+              Run rate: {inningsSummary?.runRate || "—"}
+            </span>
+          </div>
+        </div>
+      );
+    })()}
+  </section>
+)}
+
 {/* M4: PREDICTIONS AND LEADERBOARD */}
 {selectedMatch && (
   <section className="predictions-section">
@@ -3271,6 +3956,52 @@ if (!isAuthenticated) {
         )}
 
         {chatError && <p className="chat-error">{chatError}</p>}
+      </div>
+    </section>
+  )}
+  {/* ASK THE MATCH AI */}
+  {selectedMatch.source !== "cricketdata" && (
+    <section className="ask-match-section">
+      <div className="section-heading">
+        <div>
+          <div className="section-label">KRIKBUZZ AI</div>
+          <h2>Ask the Match<span>.</span></h2>
+          <p>Get answers based on this match's actual data.</p>
+        </div>
+      </div>
+
+      <div className="ask-match-panel">
+        <form className="ask-match-form" onSubmit={submitAskQuestion}>
+          <input
+            className="ask-match-input"
+            type="text"
+            value={askQuestion}
+            onChange={(event) => setAskQuestion(event.target.value)}
+            placeholder="Ask about scores, players, wickets or deliveries..."
+            maxLength={500}
+            disabled={askLoading}
+          />
+          <button
+            className="ask-match-button"
+            type="submit"
+            disabled={askLoading || !askQuestion.trim()}
+          >
+            {askLoading ? "Thinking..." : "Ask AI"}
+          </button>
+        </form>
+
+        {askError && <p className="ask-match-error">{askError}</p>}
+
+        {askLoading && (
+          <p className="ask-match-loading">Analyzing this match...</p>
+        )}
+
+        {askAnswer && (
+          <div className="ask-match-answer">
+            <div className="ask-match-answer-label">KRIKBUZZ AI ANSWER</div>
+            <p>{askAnswer}</p>
+          </div>
+        )}
       </div>
     </section>
   )}
@@ -3576,3 +4307,6 @@ if (!isAuthenticated) {
 }
 
 export default App;
+
+
+

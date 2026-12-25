@@ -55,11 +55,14 @@ model Match {
   predictions  Prediction[]
   chatMessages ChatMessage[]
   innings      Innings[]
+  squads       MatchSquad[]
 }
 
 model Delivery {
   id          String   @id @default(uuid())
   matchId     String
+  batterId    String?
+  bowlerId    String?
   seq         Int
   innings     Int
   over        Int
@@ -67,6 +70,10 @@ model Delivery {
   runs        Int      @default(0)
   extras      Int      @default(0)
   totalRuns   Int      @default(0)
+  byeRuns     Int      @default(0)
+  legByeRuns  Int      @default(0)
+  noBallRuns  Int      @default(0)
+  wideRuns    Int      @default(0)
   isWicket    Boolean  @default(false)
   isFour      Boolean  @default(false)
   isSix       Boolean  @default(false)
@@ -75,30 +82,32 @@ model Delivery {
   commentary  String?
   createdAt   DateTime @default(now())
 
-  match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  match  Match   @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  batter Player? @relation("DeliveryBatter", fields: [batterId], references: [id], onDelete: SetNull)
+  bowler Player? @relation("DeliveryBowler", fields: [bowlerId], references: [id], onDelete: SetNull)
 
   @@unique([matchId, seq])
   @@index([matchId, innings, over, ball])
 }
 
 model Prediction {
-  id              String   @id @default(uuid())
-  userId          String
-  matchId         String
-  innings         Int
-  over            Int
+  id      String @id @default(uuid())
+  userId  String
+  matchId String
+  innings Int
+  over    Int
 
   // New exact-over predictions
-  predictedRuns   Int      @default(0)
-  predictedFours  Int      @default(0)
-  predictedSixes  Int      @default(0)
-  predictedWicket Boolean  @default(false)
+  predictedRuns   Int     @default(0)
+  predictedFours  Int     @default(0)
+  predictedSixes  Int     @default(0)
+  predictedWicket Boolean @default(false)
 
   // Retained temporarily for compatibility with old records
-  bucket          PredictionBucket?
+  bucket PredictionBucket?
 
-  points          Int      @default(0)
-  createdAt       DateTime @default(now())
+  points    Int      @default(0)
+  createdAt DateTime @default(now())
 
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
   match Match @relation(fields: [matchId], references: [id], onDelete: Cascade)
@@ -133,4 +142,57 @@ model Innings {
   match         Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
 
   @@unique([matchId, inningsNumber])
+}
+
+model Player {
+  id           String  @id @default(uuid())
+  externalId   String? @unique
+  name         String
+  teamName     String
+  country      String?
+  role         String
+  imageUrl     String?
+  battingStyle String?
+  bowlingStyle String?
+
+  matches        Int    @default(0)
+  runs           Int    @default(0)
+  highestScore   Int    @default(0)
+  hundreds       Int    @default(0)
+  fifties        Int    @default(0)
+  battingAverage Float?
+  strikeRate     Float?
+
+  wickets           Int          @default(0)
+  bowlingAverage    Float?
+  economy           Float?
+  // Cached career research and its source information
+  careerResearch    Json?
+  careerResearchAt  DateTime?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  squads            MatchSquad[]
+  battingDeliveries Delivery[]   @relation("DeliveryBatter")
+  bowlingDeliveries Delivery[]   @relation("DeliveryBowler")
+
+  @@index([teamName])
+  @@index([name])
+}
+
+model MatchSquad {
+  id             String   @id @default(uuid())
+  matchId        String
+  playerId       String
+  isCaptain      Boolean  @default(false)
+  isWicketkeeper Boolean  @default(false)
+  isSubstitute   Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  match  Match  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, playerId])
+  @@index([matchId])
+  @@index([playerId])
 }

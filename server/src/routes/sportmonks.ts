@@ -82,6 +82,160 @@ const DETAIL_INCLUDE =
   "localteam,visitorteam,league,venue,runs,batting,bowling,lineup,balls,balls.batsman,balls.bowler,balls.score";
 
 const getToken = () => process.env.SPORTMONKS_API_TOKEN;
+// Cache Sportmonks country names to avoid repeated API requests.
+const countryNameCache = new Map<number, string>();
+
+async function getSportmonksCountryName(
+  countryId: number | null | undefined
+): Promise<string | null> {
+  if (countryId == null || !Number.isFinite(Number(countryId))) {
+    return null;
+  }
+
+  const id = Number(countryId);
+
+  const cached = countryNameCache.get(id);
+  if (cached) {
+    return cached;
+  }
+
+  const token = getToken();
+  if (!token) {
+    return null;
+  }
+
+  try {
+    const url = new URL(
+      `${SPORTMONKS_BASE_URL}/countries/${id}`
+    );
+
+    url.searchParams.set("api_token", token);
+
+    const response = await fetch(url.toString());
+
+    if (!response.ok) {
+      console.error(
+        `Sportmonks country lookup failed for ID ${id}:`,
+        response.status
+      );
+      return null;
+    }
+
+    const result: any = await response.json();
+    const countryName = result?.data?.name;
+
+    if (
+      typeof countryName === "string" &&
+      countryName.trim()
+    ) {
+      countryNameCache.set(id, countryName.trim());
+      return countryName.trim();
+    }
+
+    return null;
+  } catch (error) {
+    console.error(
+      `Sportmonks country lookup error for ID ${id}:`,
+      error instanceof Error ? error.message : error
+    );
+    return null;
+  }
+}
+
+// Refresh only a player's country from Sportmonks.
+router.post("/players/:playerId/refresh-country", async (req, res) => {
+  try {
+    const playerId = String(req.params.playerId);
+
+    const player = await prisma.player.findUnique({
+      where: { id: playerId },
+      select: {
+        id: true,
+        name: true,
+        externalId: true,
+      },
+    });
+
+    if (!player) {
+      res.status(404).json({
+        success: false,
+        message: "Player not found.",
+      });
+      return;
+    }
+
+    if (!player.externalId) {
+      res.status(400).json({
+        success: false,
+        message: "Player has no Sportmonks external ID.",
+      });
+      return;
+    }
+
+    const token = getToken();
+
+    if (!token) {
+      res.status(500).json({
+        success: false,
+        message: "Sportmonks API token is not configured.",
+      });
+      return;
+    }
+
+    const url = new URL(
+      `${SPORTMONKS_BASE_URL}/players/${encodeURIComponent(player.externalId)}`
+    );
+
+    url.searchParams.set("api_token", token);
+
+    const response = await fetch(url.toString());
+    const result: any = await response.json();
+
+    if (!response.ok) {
+      res.status(response.status).json({
+        success: false,
+        message: "Sportmonks player lookup failed.",
+      });
+      return;
+    }
+
+    const countryId = result?.data?.country_id;
+    const countryName = await getSportmonksCountryName(countryId);
+
+    if (!countryName) {
+      res.status(404).json({
+        success: false,
+        message: "Country information is unavailable from Sportmonks.",
+        countryId: countryId ?? null,
+      });
+      return;
+    }
+
+    const updatedPlayer = await prisma.player.update({
+      where: { id: player.id },
+      data: { country: countryName },
+      select: {
+        id: true,
+        name: true,
+        country: true,
+        teamName: true,
+      },
+    });
+
+    res.json({
+      success: true,
+      message: "Player country refreshed successfully.",
+      data: updatedPlayer,
+    });
+  } catch (error) {
+    console.error("Player country refresh error:", error);
+
+    res.status(500).json({
+      success: false,
+      message: "Unable to refresh player country.",
+    });
+  }
+});
 
 const getDateString = (date: Date) =>
   date.toISOString().slice(0, 10);
@@ -212,6 +366,115 @@ async function registerSportmonksMatch(fixture: any) {
 };
 
 
+// Sync real Sportmonks player profiles and match squads into Neon.
+async function syncSportmonksSquad(matchId: string, fixture: any) {
+  const lineup = Array.isArray(fixture.lineup)
+    ? fixture.lineup
+    : [];
+
+  if (lineup.length === 0) {
+    console.log(
+      `No lineup available yet for Sportmonks fixture ${fixture.id}`
+    );
+    return;
+  }
+
+  const teamNames = new Map<number, string>();
+
+  if (fixture.localteam?.id != null) {
+    teamNames.set(
+      Number(fixture.localteam.id),
+      fixture.localteam.name || "Team A"
+    );
+  }
+
+  if (fixture.visitorteam?.id != null) {
+    teamNames.set(
+      Number(fixture.visitorteam.id),
+      fixture.visitorteam.name || "Team B"
+    );
+  }
+
+  let synced = 0;
+
+  for (const entry of lineup) {
+    const externalId =
+      entry?.id != null ? String(entry.id) : null;
+
+    const name =
+      entry?.fullname ||
+      [entry?.firstname, entry?.lastname]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+
+    const teamId = Number(entry?.lineup?.team_id);
+    const teamName = teamNames.get(teamId);
+
+    if (!externalId || !name || !teamName) {
+      continue;
+    }
+
+    // Resolve the player's actual nationality from Sportmonks.
+    const countryName = await getSportmonksCountryName(
+      entry?.country_id
+    );
+
+    const player = await prisma.player.upsert({
+      where: { externalId },
+      create: {
+        externalId,
+        name,
+        teamName,
+        country: countryName,
+        role: entry?.position?.name || "Unknown",
+        imageUrl: entry?.image_path || null,
+        battingStyle: entry?.battingstyle || null,
+        bowlingStyle: entry?.bowlingstyle || null,
+      },
+      update: {
+        name,
+        teamName,
+        // Preserve an existing country if lookup fails.
+        country: countryName ?? undefined,
+        role: entry?.position?.name || "Unknown",
+        imageUrl: entry?.image_path || null,
+        battingStyle: entry?.battingstyle || null,
+        bowlingStyle: entry?.bowlingstyle || null,
+      },
+    });
+
+    await prisma.matchSquad.upsert({
+      where: {
+        matchId_playerId: {
+          matchId,
+          playerId: player.id,
+        },
+      },
+      create: {
+        matchId,
+        playerId: player.id,
+        isCaptain: Boolean(entry?.lineup?.captain),
+        isWicketkeeper: Boolean(entry?.lineup?.wicketkeeper),
+        isSubstitute: Boolean(entry?.lineup?.substitution),
+      },
+      update: {
+        isCaptain: Boolean(entry?.lineup?.captain),
+        isWicketkeeper: Boolean(entry?.lineup?.wicketkeeper),
+        isSubstitute: Boolean(entry?.lineup?.substitution),
+      },
+    });
+
+    synced++;
+  }
+
+  console.log(
+    `Sportmonks squad sync: ${synced} players saved for fixture ${fixture.id}`
+  );
+}
+
+
+
 // Build factual fallback commentary if Gemini is unavailable.
 function buildSportmonksFallbackCommentary(providerBall: any, score: any, totalRuns: number, isWicket: boolean, wideRuns: number, noBallRuns: number, byeRuns: number, legByeRuns: number) {
   const batter = providerBall.batsman?.fullname || "The batter";
@@ -285,7 +548,40 @@ async function syncSportmonksDeliveries(
   if (providerBalls.length === 0) {
     return;
   }
+  // Resolve Sportmonks player IDs to local Prisma Player IDs.
+  const externalPlayerIds: string[] = Array.from(
+    new Set<string>(
+      providerBalls.flatMap((providerBall: any) =>
+        [
+          providerBall.batsman?.id,
+          providerBall.bowler?.id,
+        ]
+          .filter((id: unknown): id is string | number =>
+            typeof id === "string" || typeof id === "number"
+          )
+          .map((id: string | number) => String(id))
+      )
+    )
+  );
 
+  const syncedPlayers = await prisma.player.findMany({
+    where: {
+      externalId: {
+        in: externalPlayerIds,
+      },
+    },
+    select: {
+      id: true,
+      externalId: true,
+    },
+  });
+
+  const playerIdByExternalId = new Map(
+    syncedPlayers.map((player) => [
+      player.externalId,
+      player.id,
+    ])
+  );
   // Load existing deliveries so we can preserve AI commentary.
   const existingDeliveries = await prisma.delivery.findMany({
     where: { matchId },
@@ -345,6 +641,15 @@ for (const batting of fixture.batting || []) {
 
   for (let index = 0; index < providerBalls.length; index++) {
     const providerBall = providerBalls[index];
+        const batterId =
+      providerBall.batsman?.id != null
+        ? playerIdByExternalId.get(String(providerBall.batsman.id)) ?? null
+        : null;
+
+    const bowlerId =
+      providerBall.bowler?.id != null
+        ? playerIdByExternalId.get(String(providerBall.bowler.id)) ?? null
+        : null;
     const score = providerBall.score || {};
     const inningsMatch = String(
       providerBall.scoreboard || ""
@@ -478,6 +783,8 @@ if (needsAICommentary) {
       },
       create: {
         matchId,
+        batterId,
+        bowlerId,
         seq,
         innings,
         over,
@@ -485,6 +792,10 @@ if (needsAICommentary) {
         runs,
         extras,
         totalRuns,
+        byeRuns,
+        legByeRuns,
+        noBallRuns,
+        wideRuns,
         isWicket,
         isFour: Boolean(score.four),
         isSix: Boolean(score.six),
@@ -495,12 +806,18 @@ if (needsAICommentary) {
         commentary: commentary || fallbackCommentary,
       },
       update: {
+         batterId,
+        bowlerId,
         innings,
         over,
         ball,
-        runs,
+              runs,
         extras,
         totalRuns,
+        byeRuns,
+        legByeRuns,
+        noBallRuns,
+        wideRuns,
         isWicket,
         isFour: Boolean(score.four),
         isSix: Boolean(score.six),
@@ -824,7 +1141,7 @@ router.get("/fixtures/:id", async (req, res) => {
 
     // Register the match, then persist its actual deliveries.
 const match = await registerSportmonksMatch(fixture);
-
+await syncSportmonksSquad(match.id, fixture);
 await syncSportmonksDeliveries(match.id, fixture);
 
 await settleSportmonksPredictions(match.id);
@@ -839,6 +1156,159 @@ await settleSportmonksPredictions(match.id);
     return res.status(500).json({
       success: false,
       message: "Unable to fetch or register Sportmonks fixture.",
+      error:
+        error instanceof Error
+          ? error.message
+          : "Unknown error",
+    });
+  }
+});
+// Fetch a player's real career statistics from Sportmonks.
+
+// Fetch a player's real career statistics with season and league details.
+router.get("/players/:id/career", async (req, res) => {
+  const token = getToken();
+
+  if (!token) {
+    return res.status(500).json({
+      success: false,
+      message: "Sportmonks API token is not configured.",
+    });
+  }
+
+  const playerId = String(req.params.id || "").trim();
+
+  if (!playerId || !/^\d+$/.test(playerId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid Sportmonks player ID.",
+    });
+  }
+
+  try {
+    // First, fetch the player's career records.
+    const playerUrl = new URL(
+      `${SPORTMONKS_BASE_URL}/players/${playerId}`
+    );
+
+    playerUrl.searchParams.set("api_token", token);
+    playerUrl.searchParams.set("include", "career");
+
+    const playerResponse = await fetch(playerUrl.toString());
+    const playerResult: any = await playerResponse.json();
+
+    if (!playerResponse.ok) {
+      return res.status(playerResponse.status).json({
+        success: false,
+        message: "Sportmonks player career request failed.",
+        error: playerResult,
+      });
+    }
+
+    const player = playerResult.data;
+
+    if (!player) {
+      return res.status(404).json({
+        success: false,
+        message: "Player not found.",
+      });
+    }
+
+    const career = Array.isArray(player.career)
+      ? player.career
+      : [];
+
+    // Collect unique season IDs so each season is fetched only once.
+    const seasonIds = [
+      ...new Set(
+        career
+          .map((record: any) => record.season_id)
+          .filter((id: any) => id !== null && id !== undefined)
+          .map((id: any) => String(id))
+      ),
+    ];
+
+    // Fetch season and league information from Sportmonks.
+    const seasonResults = await Promise.all(
+      seasonIds.map(async (seasonId) => {
+        try {
+          const seasonUrl = new URL(
+            `${SPORTMONKS_BASE_URL}/seasons/${seasonId}`
+          );
+
+          seasonUrl.searchParams.set("api_token", token);
+          seasonUrl.searchParams.set("include", "league");
+
+          const response = await fetch(seasonUrl.toString());
+
+          if (!response.ok) {
+            console.error(
+              `Unable to fetch Sportmonks season ${seasonId}:`,
+              response.status
+            );
+            return [seasonId, null];
+          }
+
+          const result: any = await response.json();
+          const season = result.data;
+          
+
+          if (!season) {
+            return [seasonId, null];
+          }
+
+          return [
+            seasonId,
+            {
+              id: season.id,
+              name: season.name ?? null,
+              code: season.code ?? null,
+              year: season.year ?? null,
+              leagueId:
+                season.league_id ??
+                season.league?.id ??
+                null,
+              leagueName: season.league?.name ?? null,
+              leagueCode: season.league?.code ?? null,
+              leagueType: season.league?.type ?? null,
+              country: season.league?.country?.name ?? null,
+            },
+          ];
+        } catch (error) {
+          console.error(
+            `Sportmonks season lookup failed for ${seasonId}:`,
+            error
+          );
+          return [seasonId, null];
+        }
+      })
+    );
+
+    const seasonMap = new Map<string, any>(
+  seasonResults as [string, any][]
+);
+
+    // Attach real competition information to every career record.
+    const enrichedCareer = career.map((record: any) => ({
+      ...record,
+      season:
+        seasonMap.get(String(record.season_id)) ?? null,
+    }));
+
+    return res.json({
+      success: true,
+      provider: "Sportmonks",
+      data: {
+        ...player,
+        career: enrichedCareer,
+      },
+    });
+  } catch (error) {
+    console.error("Sportmonks player career error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch player career statistics.",
       error:
         error instanceof Error
           ? error.message
