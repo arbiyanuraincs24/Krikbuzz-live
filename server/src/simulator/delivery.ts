@@ -1,6 +1,6 @@
 
 import { prisma } from "../config/prisma.ts";
-
+import { calculatePredictionPoints } from "../utils/scoring.ts";
 const RUN_OPTIONS = [0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 4, 6];
 
 const MAX_OVERS = 20;
@@ -275,33 +275,17 @@ export async function generateDelivery(
       });
 
       for (const prediction of predictions) {
-        const runsDifference = Math.abs(
-          prediction.predictedRuns - actualRuns
-        );
+              const points = calculatePredictionPoints(
+        prediction.predictedRuns,
+        actualRuns,
+        prediction.predictedFours,
+        actualFours,
+        prediction.predictedSixes,
+        actualSixes,
+        prediction.predictedWicket,
+        actualWicket
+      );
 
-        const runPoints =
-          runsDifference === 0
-            ? 10
-            : runsDifference === 1
-              ? 7
-              : runsDifference === 2
-                ? 4
-                : 0;
-
-        const fourPoints =
-          prediction.predictedFours === actualFours ? 5 : 0;
-
-        const sixPoints =
-          prediction.predictedSixes === actualSixes ? 5 : 0;
-
-        const wicketPoints =
-          prediction.predictedWicket === actualWicket ? 5 : 0;
-
-        const points =
-          runPoints +
-          fourPoints +
-          sixPoints +
-          wicketPoints;
 
         await tx.prediction.update({
           where: { id: prediction.id },

@@ -1,6 +1,11 @@
 
 import express, { type Request, type Response } from "express";
 import { prisma } from "../config/prisma.ts";
+import {
+  calculateInningsScore,
+  calculateOvers,
+  calculateRunRate,
+} from "../utils/scoring.ts";
 
 const router = express.Router();
 
@@ -141,55 +146,48 @@ router.get(
           (item) => item.inningsNumber === inningsNumber
         );
 
-        // Use actual ball-by-ball data whenever available.
-        if (inningsDeliveries.length > 0) {
-          const runs = inningsDeliveries.reduce(
-            (total, delivery) => total + delivery.totalRuns,
-            0
-          );
+// Use actual ball-by-ball data whenever available.
+if (inningsDeliveries.length > 0) {
+  const { runs, wickets, legalBalls } =
+    calculateInningsScore(
+      inningsDeliveries.map((delivery) => ({
+        totalRuns: delivery.totalRuns,
+        isWicket: delivery.isWicket,
+        isLegalBall: delivery.isLegalBall,
+      }))
+    );
 
-          const wickets = inningsDeliveries.filter(
-            (delivery) => delivery.isWicket
-          ).length;
+  const runRate = calculateRunRate(runs, legalBalls);
 
-          const legalBalls = inningsDeliveries.filter(
-            (delivery) => delivery.isLegalBall
-          ).length;
+  return {
+    innings: inningsNumber,
+    battingTeam:
+      savedSummary?.battingTeam ??
+      (inningsNumber === 1 ? match.teamA : match.teamB),
+    runs,
+    wickets,
+    legalBalls,
+    overs: calculateOvers(legalBalls),
+    runRate,
+    source: "delivery-feed",
+  };
+}
 
-          const runRate =
-            legalBalls > 0
-              ? Number((runs / (legalBalls / 6)).toFixed(2))
-              : 0;
+// Historical fallback when ball-by-ball data is unavailable.
+if (savedSummary) {
+  return {
+    innings: inningsNumber,
+    battingTeam: savedSummary.battingTeam,
+    runs: savedSummary.runs,
+    wickets: savedSummary.wickets,
+    legalBalls: savedSummary.legalBalls,
+    overs: calculateOvers(savedSummary.legalBalls),
+    runRate: savedSummary.runRate,
+    source: "historical-summary",
+  };
+}
 
-          return {
-            innings: inningsNumber,
-            battingTeam:
-              savedSummary?.battingTeam ??
-              (inningsNumber === 1 ? match.teamA : match.teamB),
-            runs,
-            wickets,
-            legalBalls,
-            overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-            runRate,
-            source: "deliveries",
-          };
-        }
-
-        // Historical fallback when ball-by-ball data is unavailable.
-        if (savedSummary) {
-          return {
-            innings: inningsNumber,
-            battingTeam: savedSummary.battingTeam,
-            runs: savedSummary.runs,
-            wickets: savedSummary.wickets,
-            legalBalls: savedSummary.legalBalls,
-            overs: `${Math.floor(savedSummary.legalBalls / 6)}.${savedSummary.legalBalls % 6}`,
-            runRate: savedSummary.runRate,
-            source: "historical-summary",
-          };
-        }
-
-        return null;
+return null;
       }).filter((item) => item !== null);
 
       const currentInnings =
