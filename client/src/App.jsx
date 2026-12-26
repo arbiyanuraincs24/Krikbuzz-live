@@ -8,7 +8,11 @@ import {
 import "./App.css";
 import RecordsPage from "./RecordsPage";
 
-const API_BASE = "http://localhost:5000";
+const API_BASE = (
+  import.meta.env.VITE_API_URL || "http://localhost:5000"
+).replace(/\/$/, "");
+
+const WS_BASE = API_BASE.replace(/^http/, "ws");
 
 const normalizeTeam = (name) =>
   String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -1665,7 +1669,7 @@ setSelectedDeliveries(deliveriesWithCommentary);
       updateConnectionStatus(matchId, "connecting");
 
       const socket = new WebSocket(
-        `ws://localhost:5000/ws?matchId=${encodeURIComponent(
+        `${WS_BASE}/ws?matchId=${encodeURIComponent(
           matchId
         )}&since=${since}`
       );
@@ -1916,7 +1920,7 @@ const submitChatMessage = async (event) => {
   }
 };
 
-// Ask the Match — use the selected match's database context.
+// Ask the Match ï¿½ use the selected match's database context.
 const submitAskQuestion = async (event) => {
   event.preventDefault();
 
